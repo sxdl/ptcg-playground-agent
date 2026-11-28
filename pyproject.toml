@@ -1,0 +1,9 @@
+﻿[project]
+name = "ptcg-ag"
+version = "0.0.1"
+description = "PTCG Playground agent: env harness, training, arena"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["ptcg", "ptcg.envs", "ptcg.agents", "ptcg.scripts"]
