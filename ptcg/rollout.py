@@ -21,11 +21,10 @@ def _random_action(obs: dict) -> list[int]:
 
 def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[int],
                 max_decisions: int, conn, seed: int):
-    """Own `games` CGGame objects; talk to master via conn.
+    """Own games SEQUENTIALLY (engine supports one active battle per process).
 
-    Protocol per tick:
-      worker -> master: {"req": [per-game encoded decision], "fin": [per-game finish report]}
-      master -> worker: {"act": {gid: [option indices]}}
+    Parallelism comes from the number of worker processes. Per tick the worker
+    sends at most ONE decision request (its single active game).
     """
     rng = random.Random(seed + worker_id * 9176)
     from ptcg.envs.cg_env import CGGame  # engine import inside worker
@@ -35,44 +34,33 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
             return generate_random_deck(rng)
         return list(sample_deck)
 
-    state: dict[int, dict] = {}
-    next_gid = 0
-
-    def new_game() -> dict:
-        nonlocal next_gid
+    def new_game():
         while True:
             d = make_deck()
-            g = CGGame(d, d, max_decisions=max_decisions)  # mirror for v1
+            g = CGGame(d, d, max_decisions=max_decisions)
             try:
                 obs = g.reset()
-                break
+                return g, obs
             except RuntimeError:
                 continue
-        st = dict(game=g, obs=obs, alive=True)
-        state[next_gid] = st
-        next_gid += 1
-        return st
 
-    for _ in range(games):
-        new_game()
-
+    game, obs = new_game()
+    gid = worker_id * games  # stable id space per worker
+    local = 0
     try:
         while True:
             msg = conn.recv()
             if msg == "close":
                 break
-            # msg = {"tick": n}
             reqs, fins = [], []
-            for gid, st in state.items():
-                if not st["alive"]:
-                    continue
-                obs = st["obs"]
-                cur = obs.get("current") or {}
-                if obs.get("select") is None or cur.get("result", -1) != -1:
-                    fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
-                                     result=cur.get("result", -1), done=True))
-                    new_game()  # keep pool width constant
-                    continue
+            cur = obs.get("current") or {}
+            if obs.get("select") is None or cur.get("result", -1) != -1:
+                fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
+                                 result=cur.get("result", -1), done=True))
+                game.close()
+                game, obs = new_game()
+                gid += 1
+            else:
                 feats = E.encode_decision(obs)
                 feats["gid"] = gid
                 feats["seat"] = int(cur.get("yourIndex", 0))
@@ -80,31 +68,34 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                 reqs.append(feats)
             conn.send({"req": reqs, "fin": fins})
             acts = conn.recv()["act"]
-            for gid, action in acts.items():
-                st = state[gid]
+            for action in acts.values():
                 try:
-                    res = st["game"].step(action)
+                    res = game.step(action)
                 except (IndexError, ValueError):
-                    # illegal combo -> fallback random legal subset
                     res = None
                     try:
-                        res = st["game"].step(_random_action(st["obs"]))
+                        res = game.step(_random_action(obs))
                     except Exception:
                         res = None
                 if res is None:
-                    cur = st["obs"].get("current") or {}
-                    fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
-                                     result=2, done=True))  # count as draw
-                    new_game()
+                    cur2 = obs.get("current") or {}
+                    fins.append(dict(gid=gid, seat=cur2.get("yourIndex", 0),
+                                     result=2, done=True))
+                    game.close()
+                    game, obs = new_game()
+                    gid += 1
                     continue
-                st["obs"] = res.obs
+                obs = res.obs
                 if res.done:
+                    cur2 = obs.get("current") or {}
                     fins.append(dict(gid=gid, seat=res.current_player,
                                      result=res.winner, done=True))
-                    new_game()
+                    game.close()
+                    game, obs = new_game()
+                    gid += 1
+            local += 1
     finally:
-        for st in state.values():
-            st["game"].close()
+        game.close()
 
 
 class RolloutCollector:
