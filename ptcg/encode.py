@@ -166,14 +166,14 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
     token_mask[: T_STATIC] = True
     token_mask[t0 : t0 + n_opt] = True
 
-    return dict(
-        global=g,
-        token_feat=feat,
-        token_cid=cid,
-        token_mask=token_mask,
-        opt_feat=ofeat,
-        opt_cid=ocid,
-        n_opt=np.int32(n_opt),
-        min_count=np.int32(sel.get("minCount", 0)),
-        max_count=np.int32(sel.get("maxCount", 1)),
-    )
+    return {
+        "global": g,
+        "token_feat": feat,
+        "token_cid": cid,
+        "token_mask": token_mask,
+        "opt_feat": ofeat,
+        "opt_cid": ocid,
+        "n_opt": np.int32(n_opt),
+        "min_count": np.int32(sel.get("minCount", 0)),
+        "max_count": np.int32(sel.get("maxCount", 1)),
+    }

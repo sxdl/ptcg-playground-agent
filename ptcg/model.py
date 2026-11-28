@@ -103,8 +103,8 @@ class PolicyValueNet(nn.Module):
         for i, s in enumerate(samples):
             opt_valid[i, : int(s["n_opt"])] = True
         mc = torch.from_numpy(np.stack([s["max_count"] for s in samples]))
-        return dict(
-            global=gl, token_feat=tf, token_cid=tc, token_mask=tm,
-            opt_feat=of, opt_cid=oc, n_opt=n_opt,
-            action_idx=aidx, opt_valid=opt_valid, max_count=mc,
-        )
+        return {
+            "global": gl, "token_feat": tf, "token_cid": tc, "token_mask": tm,
+            "opt_feat": of, "opt_cid": oc, "n_opt": n_opt,
+            "action_idx": aidx, "opt_valid": opt_valid, "max_count": mc,
+        }
