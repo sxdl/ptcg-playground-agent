@@ -54,7 +54,11 @@ class PolicyValueNet(nn.Module):
     def act(self, batch: dict[str, torch.Tensor], deterministic: bool = False):
         """batch on device -> (actions list[list[int]], values np[B])"""
         logits, value, _ = self._forward(batch)
-        logp_all = F.log_softmax(logits.masked_fill(~batch["opt_valid"], -1e9), dim=-1)
+        B, O = logits.shape
+        opt_valid = torch.zeros(B, O, dtype=torch.bool, device=logits.device)
+        for i, n in enumerate(batch["n_opt"].tolist()):
+            opt_valid[i, : int(n)] = True
+        logp_all = F.log_softmax(logits.masked_fill(~opt_valid, -1e9), dim=-1)
         probs = logp_all.exp()
         actions: list[list[int]] = []
         b = logits.shape[0]
