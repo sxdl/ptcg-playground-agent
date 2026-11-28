@@ -47,12 +47,15 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
     game, obs = new_game()
     gid = worker_id * games  # stable id space per worker
     local = 0
+    pending_fins: list[dict] = []   # step-phase finishes, flushed next tick
     try:
         while True:
             msg = conn.recv()
             if msg == "close":
                 break
-            reqs, fins = [], []
+            reqs: list = []
+            fins = pending_fins      # flush step-phase finishes
+            pending_fins = []
             cur = obs.get("current") or {}
             if obs.get("select") is None or cur.get("result", -1) != -1:
                 fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
@@ -82,7 +85,7 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                         res = None
                 if res is None:
                     cur2 = obs.get("current") or {}
-                    fins.append(dict(gid=gid, seat=cur2.get("yourIndex", 0),
+                    pending_fins.append(dict(gid=gid, seat=cur2.get("yourIndex", 0),
                                      result=2, done=True))
                     game.close()
                     game, obs = new_game()
