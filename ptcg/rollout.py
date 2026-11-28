@@ -90,8 +90,7 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                     continue
                 obs = res.obs
                 if res.done:
-                    cur2 = obs.get("current") or {}
-                    fins.append(dict(gid=gid, seat=res.current_player,
+                    pending_fins.append(dict(gid=gid, seat=res.current_player,
                                      result=res.winner, done=True))
                     game.close()
                     game, obs = new_game()
