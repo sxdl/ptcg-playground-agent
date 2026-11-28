@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .encode import encode_decision
+from ptcg.encode import encode_decision
 from .model import PolicyValueNet
 from .ppo import compute_gae, compute_old_logp, ppo_update
 from .rollout import RolloutCollector
@@ -160,3 +160,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
