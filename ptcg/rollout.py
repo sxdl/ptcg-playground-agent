@@ -83,16 +83,25 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
             for gid, action in acts.items():
                 st = state[gid]
                 try:
-                    st["obs"] = st["game"].step(action)
+                    res = st["game"].step(action)
                 except (IndexError, ValueError):
                     # illegal combo -> fallback random legal subset
+                    res = None
                     try:
-                        st["obs"] = st["game"].step(_random_action(st["obs"]))
+                        res = st["game"].step(_random_action(st["obs"]))
                     except Exception:
-                        cur = (st["obs"].get("current") or {})
-                        fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
-                                         result=2, done=True))  # count as draw
-                        new_game()
+                        res = None
+                if res is None:
+                    cur = st["obs"].get("current") or {}
+                    fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
+                                     result=2, done=True))  # count as draw
+                    new_game()
+                    continue
+                st["obs"] = res.obs
+                if res.done:
+                    fins.append(dict(gid=gid, seat=res.current_player,
+                                     result=res.winner, done=True))
+                    new_game()
     finally:
         for st in state.values():
             st["game"].close()
