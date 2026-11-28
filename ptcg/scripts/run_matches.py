@@ -12,7 +12,7 @@ from pathlib import Path
 from ptcg.agents import RandomAgent
 from ptcg.envs import play_game
 
-DEFAULT_DECK = Path(__file__).resolve().parents[3] / "decks" / "deck.csv"
+DEFAULT_DECK = Path(__file__).resolve().parents[2] / "decks" / "deck_sample.csv"
 
 
 def load_deck(path: str | Path) -> list[int]:
@@ -56,3 +56,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
