@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .cards import card_table, basics_pool
 
-SAMPLE_DECK = Path(__file__).resolve().parents[2] / "decks" / "deck_sample.csv"
+SAMPLE_DECK = Path(__file__).resolve().parents[1] / "decks" / "deck_sample.csv"
 
 
 def load_sample_deck() -> list[int]:
@@ -31,3 +31,4 @@ def generate_random_deck(rng: random.Random) -> list[int]:
     energy = [cid for cid, c in tab.items() if c["is_basic_energy"]]
     deck[rng.randrange(60)] = rng.choice(energy)
     return deck
+
