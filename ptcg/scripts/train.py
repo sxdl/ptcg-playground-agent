@@ -19,9 +19,9 @@ import numpy as np
 import torch
 
 from ptcg.encode import encode_decision
-from .model import PolicyValueNet
-from .ppo import compute_gae, compute_old_logp, ppo_update
-from .rollout import RolloutCollector
+from ptcg.model import PolicyValueNet
+from ptcg.ppo import compute_gae, compute_old_logp, ppo_update
+from ptcg.rollout import RolloutCollector
 
 
 class NetAgent:
@@ -160,4 +160,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
