@@ -76,6 +76,9 @@ def run(args, rank: int = 0, world: int = 1, group=None):
         objs = [None]
         if rank == 0:
             samples, fins = collector.collect(raw, device, args.samples_per_iter)
+            dbg = getattr(collector, "last_debug", None)
+            if dbg and dbg["fins"] == 0:
+                print("[diag] zero finishes:", dbg)
             if not samples:
                 objs = [dict(stop=True)]
             else:

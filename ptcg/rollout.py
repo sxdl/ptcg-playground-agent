@@ -67,7 +67,10 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                 feats["action"] = []
                 reqs.append(feats)
             conn.send({"req": reqs, "fin": fins})
-            acts = conn.recv()["act"]
+            rep = conn.recv()
+            if rep == "close":
+                return
+            acts = rep["act"]
             for action in acts.values():
                 try:
                     res = game.step(action)
@@ -137,11 +140,12 @@ class RolloutCollector:
         """
         samples: list[dict] = []
         fins: list[dict] = []
-        pending = {id(c): 0 for c in self.conns}
+        ticks = 0
         t0 = time.time()
         while len(samples) < target_samples:
             for c in self.conns:
-                if c.poll():
+                while c.poll():
+                    ticks += 1
                     try:
                         msg = c.recv()
                     except EOFError:
@@ -164,8 +168,10 @@ class RolloutCollector:
                             out[s2["gid"]] = acts[i]
                         c.send({"act": out})
                         c.send({"tick": 1})  # worker loops back to recv
-            if time.time() - t0 > 600:
+            if time.time() - t0 > 900:
                 break
+        self.last_debug = dict(ticks=ticks, fins=len(fins), samples=len(samples),
+                               t=round(time.time() - t0, 1))
         return samples, fins
 
 
