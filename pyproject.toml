@@ -1,9 +1,12 @@
 ﻿[project]
 name = "ptcg-ag"
-version = "0.0.1"
-description = "PTCG Playground agent: env harness, training, arena"
+version = "0.1.0"
+description = "PTCG Playground agent: env harness, PPO self-play training, arena"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.4"]
 
 [tool.setuptools]
 packages = ["ptcg", "ptcg.envs", "ptcg.agents", "ptcg.scripts"]
