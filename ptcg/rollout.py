@@ -118,6 +118,8 @@ class RolloutCollector:
             self.conns.append(parent)
             self.procs.append(p)
         self.n_games = n_workers * games_per_worker
+        for c in self.conns:
+            c.send({"tick": 0})  # kick off the first collection round
 
     def close(self):
         for c in self.conns:
@@ -140,7 +142,10 @@ class RolloutCollector:
         while len(samples) < target_samples:
             for c in self.conns:
                 if c.poll():
-                    msg = c.recv()
+                    try:
+                        msg = c.recv()
+                    except EOFError:
+                        raise RuntimeError("a worker process died; check worker logs")
                     for f in msg["fin"]:
                         fins.append(f)
                     if msg["req"]:
@@ -158,6 +163,7 @@ class RolloutCollector:
                             samples.append(s2)
                             out[s2["gid"]] = acts[i]
                         c.send({"act": out})
+                        c.send({"tick": 1})  # worker loops back to recv
             if time.time() - t0 > 600:
                 break
         return samples, fins
