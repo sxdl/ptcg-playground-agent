@@ -97,6 +97,13 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                     game, obs = new_game()
                     gid += 1
             local += 1
+            if local % 200 == 0:
+                sel = obs.get("select") or {}
+                cur = obs.get("current") or {}
+                print(f"[w{worker_id}] tick={local} gid={gid} turn={cur.get('turn')} "
+                      f"n_opt={len(sel.get('option') or [])} type={sel.get('type')} "
+                      f"minC={sel.get('minCount')} maxC={sel.get('maxCount')} "
+                      f"decisions={game._decisions}", flush=True)
     finally:
         game.close()
 
