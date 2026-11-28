@@ -33,10 +33,46 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## Roadmap
 - [x] 引擎封装 + 随机 agent + 对战统计
-- [ ] 特征编码器（observation → tensor）
-- [ ] Transformer 策略+价值网络（PyTorch）
-- [ ] PPO 自博弈训练循环（单卡 → 8×4090 DDP）
-- [ ] 本地 Arena（checkpoint 挑战制）
+- [x] 特征编码器（observation → tensor，v1 简化版）
+- [x] Transformer 策略+价值网络（PyTorch, d192/3层/1.13M 参数）
+- [x] PPO 自博弈训练循环（单卡已验证；torchrun 多卡 DDP 路径就绪）
+- [x] 本地 Arena（vs random 基线；checkpoint 挑战制 TODO）
 - [ ] 提交打包（main.py + deck.csv → tar.gz）
+
+## 已验证（4060Ti 服务器）
+```
+{"iter": 6, "samples": 16384, "sps": 198, "games_done": 236, "arena_vs_random": 0.6}
+```
+终局数随训练上升（92→236），Arena 胜率 0.05→0.6（6 迭代，20 局/次噪声大）。
+
+## 训练命令
+
+4060Ti 验证（冒烟）：
+```bash
+cd ~/ptcg-ag && uv run --no-sync python -m ptcg.scripts.train \
+  --games 32 --workers 8 --samples-per-iter 16384 --iters 6 \
+  --arena-every 3 --run-dir runs/smoke
+```
+
+正式 stage1（8×4090 服务器，torchrun）：
+```bash
+cd ~/ptcg-ag && ~/.local/bin/uv venv --python 3.12 && \
+  ~/.local/bin/uv pip install numpy torch --index-url https://download.pytorch.org/whl/cu124
+torchrun --nproc_per_node=8 -m ptcg.scripts.train \
+  --games 4096 --workers 128 --samples-per-iter 131072 \
+  --iters 100000 --arena-every 50 --save-every 50 --run-dir runs/stage1
+```
+
+Arena 评估：
+```bash
+uv run --no-sync python -m ptcg.scripts.arena --ckpt runs/stage1/ckpt_best.pt --games 200 --vs random
+```
+
+## 已知 v1 简化（stage1 前待升级）
+1. 多选为 greedy top-k（非真自回归；冠军用逐选更新输入）
+2. 编码器为简化特征（非冠军 191/366 维全表；`../features_dump.txt` 可逐维补齐）
+3. 牌组池仅 sample 牌镜像（`--deck-mode random` 已有随机合法牌生成）
+4. 对手无历史快照混合（3rd 方案 80/20 待实现）
+5. 引擎限制：每进程同时只能有 1 个活跃 battle → 并行度 = worker 进程数
 
 > 注意：`third_party/cg` 是赛会专有引擎，仅限参赛使用，勿外传。
