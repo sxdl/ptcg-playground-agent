@@ -165,7 +165,8 @@ def main():
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world > 1:
         rank = int(os.environ.get("RANK", "0"))
-        torch.distributed.init_process_group("nccl")
+        import datetime
+        torch.distributed.init_process_group("nccl", timeout=datetime.timedelta(minutes=180))
         try:
             run(args, rank=rank, world=world)
         finally:

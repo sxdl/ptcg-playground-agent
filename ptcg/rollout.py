@@ -152,6 +152,8 @@ class RolloutCollector:
         ticks = 0
         t0 = time.time()
         while len(samples) < target_samples:
+            # 1) drain ALL pending worker messages, accumulating one big cross-connection batch
+            msg_by_conn = []
             for c in self.conns:
                 while c.poll():
                     ticks += 1
@@ -162,22 +164,33 @@ class RolloutCollector:
                     for f in msg["fin"]:
                         fins.append(f)
                     if msg["req"]:
-                        batch = {k: [s[k] for s in msg["req"]] for k in
-                                 ("global", "token_feat", "token_cid", "token_mask",
-                                  "opt_feat", "opt_cid", "n_opt", "min_count", "max_count")}
-                        tb = {k: torch_stack(v) for k, v in batch.items()}
-                        tb = to_device(tb, device)
-                        acts, vals = net.act(tb, deterministic=deterministic)
-                        out = {}
-                        for i, s in enumerate(msg["req"]):
-                            s2 = dict(s)
-                            s2["action"] = acts[i]
-                            s2["value"] = float(vals[i])
-                            samples.append(s2)
-                            out[s2["gid"]] = acts[i]
-                        c.send({"act": out})
-                        c.send({"tick": 1})  # worker loops back to recv
-            if time.time() - t0 > 900:
+                        msg_by_conn.append((c, msg["req"]))
+            if not msg_by_conn:
+                time.sleep(0.002)
+                continue
+            # 2) ONE batched forward for every accumulated decision (this is the hot path)
+            all_reqs = [s for _, rl in msg_by_conn for s in rl]
+            batch = {k: [s[k] for s in all_reqs] for k in
+                     ("global", "token_feat", "token_cid", "token_mask",
+                      "opt_feat", "opt_cid", "n_opt", "min_count", "max_count")}
+            tb = {k: torch_stack(v) for k, v in batch.items()}
+            tb = to_device(tb, device)
+            acts, vals = net.act(tb, deterministic=deterministic)
+            # 3) split actions back per connection and reply
+            i0 = 0
+            for c, rl in msg_by_conn:
+                out = {}
+                for s in rl:
+                    a = acts[i0]
+                    s2 = dict(s)
+                    s2["action"] = a
+                    s2["value"] = float(vals[i0])
+                    samples.append(s2)
+                    out[s2["gid"]] = a
+                    i0 += 1
+                c.send({"act": out})
+                c.send({"tick": 1})
+            if time.time() - t0 > 1800:
                 break
         self.last_debug = dict(ticks=ticks, fins=len(fins), samples=len(samples),
                                t=round(time.time() - t0, 1))
