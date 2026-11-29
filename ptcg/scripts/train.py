@@ -62,7 +62,7 @@ def run(args, rank: int = 0, world: int = 1, group=None):
     run_dir = Path(args.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
     start_it = 1
     ck_path = run_dir / "ckpt_latest.pt"
-    if args.resume and ck_path.exists():
+    if not args.no_resume and ck_path.exists():
         ck = torch.load(ck_path, map_location=device)
         raw.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
