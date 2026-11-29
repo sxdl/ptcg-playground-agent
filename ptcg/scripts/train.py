@@ -58,10 +58,20 @@ def run(args, rank: int = 0, world: int = 1, group=None):
         net = torch.nn.parallel.DistributedDataParallel(net, device_ids=[rank] if device.startswith("cuda") else None)
     raw = net.module if world > 1 else net
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+
+    run_dir = Path(args.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
+    start_it = 1
+    ck_path = run_dir / "ckpt_latest.pt"
+    if args.resume and ck_path.exists():
+        ck = torch.load(ck_path, map_location=device)
+        raw.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        start_it = ck["iter"] + 1
+        if rank == 0:
+            print(f"resumed from {ck_path} at iter {start_it}")
     if rank == 0:
         print(f"device={device} world={world} params={sum(p.numel() for p in raw.parameters()):,}")
 
-    run_dir = Path(args.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "log.jsonl"
     collector = None
     if rank == 0:
@@ -71,7 +81,7 @@ def run(args, rank: int = 0, world: int = 1, group=None):
                                      max_decisions=args.max_decisions, seed=args.seed)
 
     best_wr, bootstrap = -1.0, {}
-    for it in range(1, args.iters + 1):
+    for it in range(start_it, args.iters + 1):
         t0 = time.time()
         objs = [None]
         if rank == 0:
@@ -109,7 +119,8 @@ def run(args, rank: int = 0, world: int = 1, group=None):
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             if it % args.save_every == 0 or it == args.iters:
-                torch.save(dict(model=raw.state_dict(), iter=it, args=vars(args)),
+                torch.save(dict(model=raw.state_dict(), opt=opt.state_dict(),
+                                iter=it, args=vars(args)),
                            run_dir / "ckpt_latest.pt")
             if args.arena_every and it % args.arena_every == 0:
                 raw.eval()
@@ -144,6 +155,8 @@ def main():
     ap.add_argument("--arena-games", type=int, default=40)
     ap.add_argument("--run-dir", type=str, default="runs/stage1")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-resume", action="store_true",
+                    help="ignore existing ckpt_latest.pt and start from iter 1")
     args = ap.parse_args()
 
     from ptcg.decks import load_sample_deck
