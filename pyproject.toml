@@ -1,5 +1,5 @@
 ﻿[project]
-name = "ptcg-ag"
+name = "ptcg-playground-agent"
 version = "0.1.0"
 description = "PTCG Playground agent: env harness, PPO self-play training, arena"
 requires-python = ">=3.10"

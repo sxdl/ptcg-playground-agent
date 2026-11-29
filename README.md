@@ -49,14 +49,14 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 4060Ti 验证（冒烟）：
 ```bash
-cd ~/ptcg-ag && uv run --no-sync python -m ptcg.scripts.train \
+cd ~/ptcg-playground-agent && uv run --no-sync python -m ptcg.scripts.train \
   --games 32 --workers 8 --samples-per-iter 16384 --iters 6 \
   --arena-every 3 --run-dir runs/smoke
 ```
 
 正式 stage1（8×4090 服务器，torchrun）：
 ```bash
-cd ~/ptcg-ag && ~/.local/bin/uv venv --python 3.12 && \
+cd ~/ptcg-playground-agent && ~/.local/bin/uv venv --python 3.12 && \
   ~/.local/bin/uv pip install numpy torch --index-url https://download.pytorch.org/whl/cu124
 torchrun --nproc_per_node=8 -m ptcg.scripts.train \
   --games 4096 --workers 128 --samples-per-iter 131072 \

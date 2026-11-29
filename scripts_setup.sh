@@ -1,7 +1,7 @@
 ﻿#!/usr/bin/env bash
 # One-shot server setup (WSL/Linux) for ptcg-ag.
 set -e
-cd ~/ptcg-ag
+cd ~/ptcg-playground-agent
 export PATH="$HOME/.local/bin:$PATH"
 uv venv --python 3.12 --allow-existing
 uv pip install numpy
