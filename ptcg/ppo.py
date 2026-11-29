@@ -66,7 +66,7 @@ def compute_old_logp(net, samples, device, minibatch: int = 4096):
                 s["old_logp"] = float(logp[j])
 
 
-def ppo_update(net, opt, samples, device, rank: int = 0, world: int = 1,
+def ppo_update(collate_net, forward_net, opt, samples, device, rank: int = 0, world: int = 1,
                epochs: int = 2, minibatch: int = 2048):
     adv = np.array([s["adv"] for s in samples], dtype=np.float32)
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
@@ -81,9 +81,11 @@ def ppo_update(net, opt, samples, device, rank: int = 0, world: int = 1,
         chunks = [my_idx[i : i + mb_size] for i in range(0, len(my_idx), mb_size)]
         for ch in chunks:
             mb = [samples[i] for i in ch]
-            batch = net.collate(mb)
+            batch = collate_net.collate(mb)
             batch = {k: v.to(device) for k, v in batch.items()}
-            logp, ent, value = net.evaluate(batch)
+            from .model import PolicyValueNet
+            logits, value, mask = forward_net(batch)
+            logp, ent, value = PolicyValueNet.losses_from_outputs(logits, value, mask, batch)
             old = torch.tensor([s["old_logp"] for s in mb], device=device)
             advn = torch.tensor([s["adv_n"] for s in mb], device=device)
             ret = torch.tensor([s["ret"] for s in mb], device=device)
@@ -95,7 +97,7 @@ def ppo_update(net, opt, samples, device, rank: int = 0, world: int = 1,
             loss = pi_loss + VF_COEF * v_loss - ENT_COEF * ent
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(forward_net.parameters(), 1.0)
             opt.step()
             stats["pi_loss"] += float(pi_loss); stats["v_loss"] += float(v_loss)
             stats["ent"] += float(ent); stats["steps"] += 1

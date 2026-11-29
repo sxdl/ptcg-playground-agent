@@ -51,7 +51,11 @@ def quick_arena(net, device, games: int, deck) -> float:
 
 
 def run(args, rank: int = 0, world: int = 1, group=None):
-    device = f"cuda:{rank % torch.cuda.device_count()}" if torch.cuda.is_available() else "cpu"
+    backend = os.environ.get("PTCG_BACKEND", "nccl")
+    if backend == "gloo" or not torch.cuda.is_available():
+        device = "cpu"
+    else:
+        device = f"cuda:{rank % torch.cuda.device_count()}"
     torch.manual_seed(args.seed + rank)
     net = PolicyValueNet().to(device)
     if world > 1:
@@ -83,32 +87,42 @@ def run(args, rank: int = 0, world: int = 1, group=None):
     best_wr, bootstrap = -1.0, {}
     for it in range(start_it, args.iters + 1):
         t0 = time.time()
-        objs = [None]
+        stop = False
         if rank == 0:
             samples, fins = collector.collect(raw, device, args.samples_per_iter)
             dbg = getattr(collector, "last_debug", None)
             if dbg and dbg["fins"] == 0:
                 print("[diag] zero finishes:", dbg)
             if not samples:
-                objs = [dict(stop=True)]
+                stop = True
             else:
                 compute_old_logp(raw, samples, device)
                 fin_map = {f["gid"]: f for f in fins}
                 bootstrap = compute_gae(samples, fin_map, bootstrap)
-                objs = [dict(samples=samples, fins=fins, log=dict(
-                    games_done=len(fins),
-                    p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3)))]
+                if world > 1:
+                    torch.save(dict(samples=samples, fins=fins, log=dict(
+                        games_done=len(fins),
+                        p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3))),
+                        run_dir / "_handoff.pt")
         if world > 1:
-            torch.distributed.broadcast_object_list(objs, src=0)
-        payload = objs[0]
-        if payload.get("stop"):
+            stop_t = torch.tensor([int(stop)], dtype=torch.int64)
+            torch.distributed.broadcast(stop_t, src=0)
+            stop = bool(stop_t.item())
+            if stop:
+                break
+            payload = torch.load(run_dir / "_handoff.pt", map_location="cpu", weights_only=False)
+        else:
+            payload = dict(samples=samples, fins=fins, log=dict(
+                games_done=len(fins),
+                p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3)))
+        if stop:
             if rank == 0:
                 print("no samples collected, abort")
             break
 
         samples = payload["samples"]
         net.train()
-        stats = ppo_update(net, opt, samples, device, rank=rank, world=world,
+        stats = ppo_update(raw, net, opt, samples, device, rank=rank, world=world,
                            epochs=args.epochs, minibatch=args.minibatch)
         dt = time.time() - t0
         if rank == 0:
@@ -166,7 +180,8 @@ def main():
     if world > 1:
         rank = int(os.environ.get("RANK", "0"))
         import datetime
-        torch.distributed.init_process_group("nccl", timeout=datetime.timedelta(minutes=180))
+        backend = os.environ.get("PTCG_BACKEND", "nccl")
+        torch.distributed.init_process_group(backend, timeout=datetime.timedelta(minutes=180))
         try:
             run(args, rank=rank, world=world)
         finally:

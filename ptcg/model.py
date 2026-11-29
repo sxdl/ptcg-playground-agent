@@ -51,6 +51,25 @@ class PolicyValueNet(nn.Module):
         value = torch.tanh(self.value_head(h_glob)).squeeze(-1)
         return logits, value, mask
 
+    def forward(self, batch: dict[str, torch.Tensor]):
+        """DDP-compatible forward: returns (logits, value, opt_valid_mask)."""
+        logits, value, mask = self._forward(batch)
+        return logits, value, mask
+
+    @staticmethod
+    def losses_from_outputs(logits, value, mask, batch):
+        logp_all = F.log_softmax(logits.masked_fill(~batch["opt_valid"], -1e9), dim=-1)
+        probs = logp_all.exp()
+        entropy = -(probs * logp_all.clamp(-1e9, 1e9)).sum(-1)
+        ent_mask = batch["opt_valid"].any(-1).float()
+        entropy = (entropy * ent_mask).sum() / ent_mask.sum().clamp(min=1)
+        idx = batch["action_idx"]
+        K = idx.shape[1]
+        ar = torch.arange(K, device=idx.device).unsqueeze(0)
+        logp_taken = logp_all.gather(1, idx.clamp(min=0)) * (idx >= 0)
+        logp = logp_taken.sum(-1) / K
+        return logp, entropy, value
+
     def act(self, batch: dict[str, torch.Tensor], deterministic: bool = False):
         """batch on device -> (actions list[list[int]], values np[B])"""
         logits, value, _ = self._forward(batch)
