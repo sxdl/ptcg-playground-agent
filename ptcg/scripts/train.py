@@ -105,7 +105,7 @@ def run(args, rank: int = 0, world: int = 1, group=None):
                         p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3))),
                         run_dir / "_handoff.pt")
         if world > 1:
-            stop_t = torch.tensor([int(stop)], dtype=torch.int64)
+            stop_t = torch.tensor([int(stop)], dtype=torch.int64, device=device)
             torch.distributed.broadcast(stop_t, src=0)
             stop = bool(stop_t.item())
             if stop:
