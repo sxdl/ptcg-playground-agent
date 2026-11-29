@@ -20,7 +20,7 @@ def _random_action(obs: dict) -> list[int]:
 
 
 def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[int],
-                max_decisions: int, conn, seed: int):
+                max_decisions: int, conn, seed: int, gid_base: int = 0):
     """Own games SEQUENTIALLY (engine supports one active battle per process).
 
     Parallelism comes from the number of worker processes. Per tick the worker
@@ -45,7 +45,7 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
                 continue
 
     game, obs = new_game()
-    gid = worker_id * games  # stable id space per worker
+    gid = gid_base  # unique per worker, unique across respawns
     local = 0
     pending_fins: list[dict] = []   # step-phase finishes, flushed next tick
     try:
@@ -111,66 +111,124 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
 
 
 class RolloutCollector:
-    """Master-side collector: drives workers, returns (samples, finish_reports)."""
+    """Master-side collector with a watchdog.
+
+    Workers each own ONE active game (engine constraint). The master batches
+    inference across workers. A watchdog respawns workers that stop responding
+    (e.g. engine native hang inside battle_select), so a single stuck game can
+    never freeze the whole training run.
+    """
+
+    WORKER_TIMEOUT = 120.0     # seconds without a reply -> respawn worker
+    HEARTBEAT = 60.0           # master progress print interval
 
     def __init__(self, n_workers: int, games_per_worker: int, deck_mode: str = "sample",
                   max_decisions: int = 1000, seed: int = 0):
         ctx = mp.get_context("spawn")
         sample_deck = load_sample_deck()
-        self.conns, self.procs = [], []
+        self.n_slots = n_workers
+        self.games_per_worker = games_per_worker
+        self.deck_mode = deck_mode
+        self.sample_deck = sample_deck
+        self.max_decisions = max_decisions
+        self.seed = seed
+        self.gid_base_counter = 1_000_000   # respawned workers get unique gid spaces
+        self.slots: list[dict] = []
         for w in range(n_workers):
-            parent, child = ctx.Pipe()
-            p = ctx.Process(
-                target=_workerproc,
-                args=(w, games_per_worker, deck_mode, sample_deck, max_decisions, child,
-                      seed + 1000 * w),
-                daemon=True)
-            p.start()
-            child.close()
-            self.conns.append(parent)
-            self.procs.append(p)
+            self.slots.append(self._spawn_slot(w))
         self.n_games = n_workers * games_per_worker
-        for c in self.conns:
-            c.send({"tick": 0})  # kick off the first collection round
+        for s in self.slots:
+            s["conn"].send({"tick": 0})
+
+    # -- worker lifecycle --------------------------------------------------
+    def _spawn_slot(self, slot_id: int) -> dict:
+        ctx = mp.get_context("spawn")
+        gid_base = self.gid_base_counter
+        self.gid_base_counter += 1_000_000
+        parent, child = ctx.Pipe()
+        proc = ctx.Process(
+            target=_workerproc,
+            args=(slot_id, self.games_per_worker, self.deck_mode, self.sample_deck,
+                  self.max_decisions, child, self.seed + 1000 * slot_id, gid_base),
+            daemon=True)
+        proc.start()
+        child.close()
+        return dict(slot=slot_id, conn=parent, proc=proc,
+                    last_seen=time.time(), outstanding=False, req_time=None)
+
+    def _kill_slot(self, s: dict):
+        try:
+            s["proc"].terminate()
+        except Exception:
+            pass
+        try:
+            s["conn"].close()
+        except Exception:
+            pass
+
+    def _respawn_slot(self, s: dict):
+        print(f"[master] worker slot {s['slot']} unresponsive {self.WORKER_TIMEOUT:.0f}s "
+              f"-> respawning", flush=True)
+        self._kill_slot(s)
+        new = self._spawn_slot(s["slot"])
+        new["conn"].send({"tick": 0})
+        self.slots[s["slot"]] = new
 
     def close(self):
-        for c in self.conns:
+        for s in self.slots:
             try:
-                c.send("close")
+                s["conn"].send("close")
             except Exception:
                 pass
-        for p in self.procs:
-            p.join(timeout=3)
+        for s in self.slots:
+            s["proc"].join(timeout=3)
+            if s["proc"].is_alive():
+                s["proc"].terminate()
 
+    # -- collection --------------------------------------------------------
     def collect(self, net, device, target_samples: int, deterministic: bool = False):
-        """Drive workers until target_samples decisions are collected (plus finishes).
-
-        Returns samples: list of dicts with feature arrays + action + seat + value.
-        """
+        """Drive workers until target_samples decisions are collected (plus finishes)."""
         samples: list[dict] = []
         fins: list[dict] = []
         ticks = 0
         t0 = time.time()
+        last_hb = t0
+        stalled = False
         while len(samples) < target_samples:
-            # 1) drain ALL pending worker messages, accumulating one big cross-connection batch
+            now = time.time()
+            # watchdog: respawn unresponsive workers
+            for s in self.slots:
+                if s["outstanding"] and now - s["req_time"] > self.WORKER_TIMEOUT:
+                    self._respawn_slot(s)
+            # heartbeat
+            if now - last_hb > self.HEARTBEAT:
+                outst = sum(1 for s in self.slots if s["outstanding"])
+                print(f"[master] t={now - t0:.0f}s samples={len(samples)} fins={len(fins)} "
+                      f"ticks={ticks} outstanding={outst}/{len(self.slots)}", flush=True)
+                last_hb = now
+            # 1) drain all pending messages, accumulate cross-connection batch
             msg_by_conn = []
-            for c in self.conns:
+            for s in self.slots:
+                c = s["conn"]
                 while c.poll():
                     ticks += 1
+                    s["last_seen"] = time.time()
                     try:
                         msg = c.recv()
-                    except EOFError:
-                        raise RuntimeError("a worker process died; check worker logs")
+                    except (EOFError, ConnectionResetError):
+                        print(f"[master] worker slot {s['slot']} died -> respawning", flush=True)
+                        self._respawn_slot(s)
+                        break
                     for f in msg["fin"]:
                         fins.append(f)
                     if msg["req"]:
-                        msg_by_conn.append((c, msg["req"]))
+                        msg_by_conn.append((s, msg["req"]))
             if not msg_by_conn:
                 time.sleep(0.002)
                 continue
-            # 2) ONE batched forward for every accumulated decision (this is the hot path)
-            all_reqs = [s for _, rl in msg_by_conn for s in rl]
-            batch = {k: [s[k] for s in all_reqs] for k in
+            # 2) one batched forward for all accumulated decisions
+            all_reqs = [rq for _, rl in msg_by_conn for rq in rl]
+            batch = {k: [rq[k] for rq in all_reqs] for k in
                      ("global", "token_feat", "token_cid", "token_mask",
                       "opt_feat", "opt_cid", "n_opt", "min_count", "max_count")}
             tb = {k: torch_stack(v) for k, v in batch.items()}
@@ -178,19 +236,20 @@ class RolloutCollector:
             acts, vals = net.act(tb, deterministic=deterministic)
             # 3) split actions back per connection and reply
             i0 = 0
-            for c, rl in msg_by_conn:
+            for s, rl in msg_by_conn:
                 out = {}
-                for s in rl:
+                for rq in rl:
                     a = acts[i0]
-                    s2 = dict(s)
-                    s2["action"] = a
-                    s2["value"] = float(vals[i0])
-                    samples.append(s2)
-                    out[s2["gid"]] = a
+                    rq["action"] = a
+                    rq["value"] = float(vals[i0])
+                    samples.append(rq)
+                    out[rq["gid"]] = a
                     i0 += 1
-                c.send({"act": out})
-                c.send({"tick": 1})
-            if time.time() - t0 > 1800:
+                s["outstanding"] = True
+                s["req_time"] = time.time()
+                s["conn"].send({"act": out})
+                s["conn"].send({"tick": 1})
+            if time.time() - t0 > 1800 and len(samples) > 0:
                 break
         self.last_debug = dict(ticks=ticks, fins=len(fins), samples=len(samples),
                                t=round(time.time() - t0, 1))
