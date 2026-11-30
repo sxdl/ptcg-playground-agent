@@ -10,12 +10,18 @@ WORKERS="${WORKERS:-$(nproc)}"                   # CPU processes for self-play
 GAMES="${GAMES:-4096}"
 SAMPLES="${SAMPLES:-131072}"
 ITERS="${ITERS:-200000}"
+SAVE_EVERY="${SAVE_EVERY:-10}"          # frequent checkpoints: crash loses <=10 iters
+ARENA_EVERY="${ARENA_EVERY:-50}"
 
 export PATH="$HOME/.local/bin:$PATH"
 command -v uv >/dev/null || pip install uv
 # k8s pods usually cannot resolve their own hostname; force loopback rendezvous
 export TORCH_DISABLE_SHARE_RDZV_TCP_STORE=1
 RDZV_PORT="${RDZV_PORT:-29517}"
+# crash forensics: if rank0 SIGABRTs again, flight-recorder dump lands on persistent disk
+export TORCH_NCCL_TRACE_BUFFER_SIZE=268435456
+export TORCH_NCCL_DUMP_ON_TIMEOUT=1
+export TORCH_NCCL_DEBUG_INFO_TEMP_FILE="$RUN_DIR/nccl_trace"
 
 
 cd "$REPO_DIR"
@@ -28,6 +34,7 @@ uv run --no-sync torchrun \
   --nnodes=1 --nproc-per-node="$NPROC" \
   --local-addr=127.0.0.1 \
   --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:$RDZV_PORT" \
+  --max-restarts=10 \
   -m ptcg.scripts.train \
   --games "$GAMES" \
   --workers "$WORKERS" \
@@ -36,7 +43,7 @@ uv run --no-sync torchrun \
   --epochs 2 \
   --minibatch 2048 \
   --lr 1e-4 \
-  --arena-every 50 \
+  --arena-every "$ARENA_EVERY" \
   --arena-games 200 \
-  --save-every 50 \
+  --save-every "$SAVE_EVERY" \
   --run-dir "$RUN_DIR"
