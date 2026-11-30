@@ -7,7 +7,7 @@ import torch
 GAMMA = 0.999
 CLIP = 0.2
 VF_COEF = 0.5
-ENT_COEF = 1e-4
+ENT_COEF = 3e-4
 
 
 def compute_gae(samples, fins: dict[int, dict], bootstrap: dict[int, tuple]):
@@ -69,6 +69,12 @@ def compute_old_logp(net, samples, device, minibatch: int = 4096):
 def ppo_update(collate_net, forward_net, opt, samples, device, rank: int = 0, world: int = 1,
                epochs: int = 2, minibatch: int = 2048):
     adv = np.array([s["adv"] for s in samples], dtype=np.float32)
+    finite = np.isfinite(adv)
+    n_bad = int((~finite).sum())
+    if n_bad:
+        print(f"[train] dropping {n_bad} samples with non-finite advantages", flush=True)
+        samples = [s for s, f in zip(samples, finite) if f]
+        adv = adv[finite]
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     for i, s in enumerate(samples):
         s["adv_n"] = float(adv[i])
@@ -89,12 +95,17 @@ def ppo_update(collate_net, forward_net, opt, samples, device, rank: int = 0, wo
             old = torch.tensor([s["old_logp"] for s in mb], device=device)
             advn = torch.tensor([s["adv_n"] for s in mb], device=device)
             ret = torch.tensor([s["ret"] for s in mb], device=device)
-            ratio = (logp - old).exp()
+            ratio = (logp - old).clamp(-40.0, 40.0).exp()
             s1 = ratio * advn
             s2 = torch.clamp(ratio, 1 - CLIP, 1 + CLIP) * advn
             pi_loss = -torch.min(s1, s2).mean()
             v_loss = 0.5 * (value - ret).pow(2).mean()
             loss = pi_loss + VF_COEF * v_loss - ENT_COEF * ent
+            if not torch.isfinite(loss):
+                print(f"[train] non-finite loss in minibatch -> skipped "
+                      f"(pi={float(pi_loss):.3e} v={float(v_loss):.3e})", flush=True)
+                opt.zero_grad(set_to_none=True)
+                continue
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(forward_net.parameters(), 1.0)

@@ -94,6 +94,11 @@ def run(args, rank: int = 0, world: int = 1, group=None):
         stop = False
         if rank == 0:
             samples, fins = collector.collect(raw, device, args.samples_per_iter)
+            import math
+            n0 = len(samples)
+            samples = [s for s in samples if math.isfinite(s.get("value", 0.0))]
+            if len(samples) != n0:
+                print(f"[train] dropped {n0 - len(samples)} samples with non-finite values", flush=True)
             dbg = getattr(collector, "last_debug", None)
             if dbg and dbg["fins"] == 0:
                 print("[diag] zero finishes:", dbg)

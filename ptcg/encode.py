@@ -166,6 +166,10 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
     token_mask[: T_STATIC] = True
     token_mask[t0 : t0 + n_opt] = True
 
+    # numeric hygiene: NaN/Inf must never enter the network
+    g = np.nan_to_num(g, nan=0.0, posinf=1e4, neginf=-1e4)
+    feat = np.nan_to_num(feat, nan=0.0, posinf=1e4, neginf=-1e4)
+    ofeat = np.nan_to_num(ofeat, nan=0.0, posinf=1e4, neginf=-1e4)
     return {
         "global": g,
         "token_feat": feat,
