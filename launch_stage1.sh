@@ -5,6 +5,10 @@ set -e
 
 REPO_DIR="${REPO_DIR:-/workspace/ptcg-playground-agent}"
 RUN_DIR="${RUN_DIR:-$REPO_DIR/runs/stage1}"     # point to mounted persistent disk if available
+mkdir -p "$RUN_DIR"
+# persist ALL output (script + torchrun + workers + crash dumps) to the mounted disk;
+# the platform console log is lost on job failure, this file is not.
+exec > >(tee -a "$RUN_DIR/console.log") 2>&1
 NPROC="${NPROC:-gpu}"                            # 'gpu' = auto-detect all GPUs
 WORKERS="${WORKERS:-$(nproc)}"                   # CPU processes for self-play
 GAMES="${GAMES:-4096}"

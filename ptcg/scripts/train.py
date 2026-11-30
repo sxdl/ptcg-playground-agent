@@ -64,6 +64,10 @@ def run(args, rank: int = 0, world: int = 1, group=None):
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
 
     run_dir = Path(args.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
+    # crash forensics: on SIGABRT/SEGSEGV etc., dump all Python thread stacks to persistent disk
+    import faulthandler
+    fh_file = open(run_dir / f"faulthandler_rank{rank}.log", "w")
+    faulthandler.enable(file=fh_file, all_threads=True)
     start_it = 1
     ck_path = run_dir / "ckpt_latest.pt"
     if not args.no_resume and ck_path.exists():
