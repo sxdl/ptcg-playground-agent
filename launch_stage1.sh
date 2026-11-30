@@ -2,6 +2,7 @@
 # Kingsoft Cloud (or any Linux GPU node) one-shot launch script.
 # Assumes: repo cloned to $REPO_DIR, NVIDIA GPUs visible, internet access.
 set -e
+set -o pipefail
 
 REPO_DIR="${REPO_DIR:-/workspace/ptcg-playground-agent}"
 RUN_DIR="${RUN_DIR:-$REPO_DIR/runs/stage1}"     # point to mounted persistent disk if available
