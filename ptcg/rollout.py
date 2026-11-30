@@ -20,7 +20,7 @@ def _random_action(obs: dict) -> list[int]:
 
 
 def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[int],
-                max_decisions: int, conn, seed: int, gid_base: int = 0):
+                max_decisions: int, conn, seed: int, gid_base: int = 0, pool: list = None):
     """Own games SEQUENTIALLY (engine supports one active battle per process).
 
     Parallelism comes from the number of worker processes. Per tick the worker
@@ -29,20 +29,29 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
     rng = random.Random(seed + worker_id * 9176)
     from ptcg.envs.cg_env import CGGame  # engine import inside worker
 
+    from ptcg.decks import sample_pool_pair
     def make_deck():
+        """returns (deck0, deck1)"""
+        if deck_mode == "pool":
+            return sample_pool_pair(pool, rng)
         if deck_mode == "random":
-            return generate_random_deck(rng)
-        return list(sample_deck)
+            return generate_random_deck(rng), generate_random_deck(rng)
+        d = list(sample_deck)
+        return d, d
 
     def new_game():
+        attempts = 0
         while True:
-            d = make_deck()
-            g = CGGame(d, d, max_decisions=max_decisions)
+            attempts += 1
+            d0, d1 = make_deck()
+            g = CGGame(d0, d1, max_decisions=max_decisions)
             try:
                 obs = g.reset()
                 return g, obs
             except RuntimeError:
-                continue
+                if attempts >= 30:  # hopeless pool entry -> sample deck fallback
+                    g = CGGame(sample_deck, sample_deck, max_decisions=max_decisions)
+                    return g, g.reset()
 
     game, obs = new_game()
     gid = gid_base  # unique per worker, unique across respawns
@@ -122,10 +131,14 @@ class RolloutCollector:
     WORKER_TIMEOUT = 120.0     # seconds without a reply -> respawn worker
     HEARTBEAT = 60.0           # master progress print interval
 
-    def __init__(self, n_workers: int, games_per_worker: int, deck_mode: str = "sample",
-                  max_decisions: int = 1000, seed: int = 0):
+    def __init__(self, n_workers: int, games_per_worker: int, deck_mode: str = "pool",
+                  max_decisions: int = 1000, seed: int = 0, deck_pool: list | None = None):
         ctx = mp.get_context("spawn")
         sample_deck = load_sample_deck()
+        if deck_pool is None:
+            from ptcg.decks import load_deck_pool
+            deck_pool = load_deck_pool()
+        self.deck_pool = deck_pool
         self.n_slots = n_workers
         self.games_per_worker = games_per_worker
         self.deck_mode = deck_mode
@@ -149,7 +162,8 @@ class RolloutCollector:
         proc = ctx.Process(
             target=_workerproc,
             args=(slot_id, self.games_per_worker, self.deck_mode, self.sample_deck,
-                  self.max_decisions, child, self.seed + 1000 * slot_id, gid_base),
+                  self.max_decisions, child, self.seed + 1000 * slot_id, gid_base,
+                  self.deck_pool),
             daemon=True)
         proc.start()
         child.close()

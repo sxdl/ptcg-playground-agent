@@ -83,10 +83,15 @@ def run(args, rank: int = 0, world: int = 1, group=None):
     log_path = run_dir / "log.jsonl"
     collector = None
     if rank == 0:
+        deck_pool = None
+        if args.deck_mode == "pool":
+            from ptcg.decks import load_deck_pool
+            deck_pool = load_deck_pool()
         collector = RolloutCollector(n_workers=args.workers,
                                      games_per_worker=args.games // args.workers,
                                      deck_mode=args.deck_mode,
-                                     max_decisions=args.max_decisions, seed=args.seed)
+                                     max_decisions=args.max_decisions, seed=args.seed,
+                                     deck_pool=deck_pool)
 
     best_wr, bootstrap = -1.0, {}
     for it in range(start_it, args.iters + 1):
@@ -171,7 +176,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--deck-mode", type=str, default="sample", choices=["sample", "random"])
+    ap.add_argument("--deck-mode", type=str, default="pool", choices=["pool", "sample", "random"])
     ap.add_argument("--max-decisions", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--arena-every", type=int, default=10)
