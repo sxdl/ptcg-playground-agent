@@ -182,7 +182,7 @@ class RolloutCollector:
 
     def _respawn_slot(self, s: dict):
         print(f"[master] worker slot {s['slot']} unresponsive {self.WORKER_TIMEOUT:.0f}s "
-              f"-> respawning", flush=True)
+              f"(last gid={s.get('last_gid')}) -> respawning", flush=True)
         self._kill_slot(s)
         new = self._spawn_slot(s["slot"])
         new["conn"].send({"tick": 0})
@@ -235,6 +235,7 @@ class RolloutCollector:
                 while c.poll():
                     ticks += 1
                     s["last_seen"] = time.time()
+                    s["outstanding"] = False   # worker spoke -> responsive again
                     try:
                         msg = c.recv()
                     except (EOFError, ConnectionResetError):
@@ -266,6 +267,7 @@ class RolloutCollector:
                     rq["value"] = float(vals[i0])
                     samples.append(rq)
                     out[rq["gid"]] = a
+                    s["last_gid"] = rq["gid"]
                     i0 += 1
                 s["outstanding"] = True
                 s["req_time"] = time.time()
