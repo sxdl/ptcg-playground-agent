@@ -7,7 +7,7 @@ import torch
 GAMMA = 0.999
 CLIP = 0.2
 VF_COEF = 0.5
-ENT_COEF = 3e-4
+ENT_COEF = 1e-4
 
 
 def compute_gae(samples, fins: dict[int, dict], bootstrap: dict[int, tuple]):
