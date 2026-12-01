@@ -42,10 +42,13 @@ def load_deck_pool() -> list[dict]:
 
 
 def sample_pool_pair(pool: list[dict], rng: random.Random) -> tuple[list[int], list[int]]:
-    """Sample decks weighted by LADDER FREQUENCY (matches), aligning training
-    exposure with the real opponent distribution. R1-era decks get minimal
-    weight (regularization/diversity only, they are not current opponents)."""
-    weights = [max(int(d.get("matches", 0)), 0) + 1 for d in pool]
-    d0 = rng.choices(pool, weights=weights)[0]["cards"]
-    d1 = rng.choices(pool, weights=weights)[0]["cards"]
-    return d0, d1
+    """archetype-uniform, deck weighted by matches+1 within archetype. Two independent decks."""
+    by_arch: dict[str, list[dict]] = defaultdict(list)
+    for d in pool:
+        by_arch[d["archetype"]].append(d)
+    def pick():
+        arch = rng.choice(sorted(by_arch))
+        decks = by_arch[arch]
+        weights = [d.get("matches", 0) + 1 for d in decks]
+        return rng.choices(decks, weights=weights)[0]["cards"]
+    return pick(), pick()
