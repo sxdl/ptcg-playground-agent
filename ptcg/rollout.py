@@ -214,11 +214,19 @@ class RolloutCollector:
             for s in self.slots:
                 if s["outstanding"] and now - s["req_time"] > self.WORKER_TIMEOUT:
                     self._respawn_slot(s)
-            # heartbeat
+            # heartbeat (+ master RSS memory watch: OOM/leak detector)
             if now - last_hb > self.HEARTBEAT:
                 outst = sum(1 for s in self.slots if s["outstanding"])
+                rss = ""
+                try:
+                    for line in open("/proc/self/status"):
+                        if line.startswith("VmRSS"):
+                            rss = " rss=" + line.split(":")[1].strip()
+                            break
+                except Exception:
+                    pass
                 print(f"[master] t={now - t0:.0f}s samples={len(samples)} fins={len(fins)} "
-                      f"ticks={ticks} outstanding={outst}/{len(self.slots)}", flush=True)
+                      f"ticks={ticks} outstanding={outst}/{len(self.slots)}{rss}", flush=True)
                 last_hb = now
             # 1) drain all pending messages, accumulate cross-connection batch
             msg_by_conn = []
