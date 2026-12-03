@@ -41,6 +41,7 @@ uv run --no-sync torchrun \
   --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:$RDZV_PORT" \
   --max-restarts=10 \
   -m ptcg.scripts.train \
+  --deck-mode "${DECK_MODE:-pool}" \
   --games "$GAMES" \
   --workers "$WORKERS" \
   --samples-per-iter "$SAMPLES" \

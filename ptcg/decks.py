@@ -52,3 +52,17 @@ def sample_pool_pair(pool: list[dict], rng: random.Random) -> tuple[list[int], l
         weights = [d.get("matches", 0) + 1 for d in decks]
         return rng.choices(decks, weights=weights)[0]["cards"]
     return pick(), pick()
+
+def top_ladder_decks(n: int = 30, max_per_arch: int = 2) -> list[dict]:
+    """Meta-relevant subset: top ladder decks by usage, capped per archetype."""
+    pool = load_deck_pool()
+    ladder = sorted([d for d in pool if d["source"] == "ladder"],
+                    key=lambda d: -d.get("matches", 0))
+    chosen, arch_cnt = [], {}
+    for d in ladder:
+        a = d["archetype"]
+        if arch_cnt.get(a, 0) < max_per_arch:
+            chosen.append(d); arch_cnt[a] = arch_cnt.get(a, 0) + 1
+        if len(chosen) >= n:
+            break
+    return chosen

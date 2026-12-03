@@ -29,9 +29,18 @@ def _workerproc(worker_id: int, games: int, deck_mode: str, sample_deck: list[in
     rng = random.Random(seed + worker_id * 9176)
     from ptcg.envs.cg_env import CGGame  # engine import inside worker
 
-    from ptcg.decks import sample_pool_pair
+    from ptcg.decks import sample_pool_pair, top_ladder_decks
+    ladder_subset = None
     def make_deck():
         """returns (deck0, deck1)"""
+        if deck_mode == "ladder":
+            nonlocal ladder_subset
+            if ladder_subset is None:
+                ladder_subset = top_ladder_decks(30)
+            weights = [max(int(d.get("matches", 0)), 0) + 1 for d in ladder_subset]
+            d0 = rng.choices(ladder_subset, weights=weights)[0]["cards"]
+            d1 = rng.choices(ladder_subset, weights=weights)[0]["cards"]
+            return d0, d1
         if deck_mode == "pool":
             return sample_pool_pair(pool, rng)
         if deck_mode == "random":

@@ -177,7 +177,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--deck-mode", type=str, default="pool", choices=["pool", "sample", "random"])
+    ap.add_argument("--deck-mode", type=str, default="pool", choices=["pool", "ladder", "sample", "random"])
     ap.add_argument("--max-decisions", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--arena-every", type=int, default=10)
