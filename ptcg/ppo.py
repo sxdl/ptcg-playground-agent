@@ -95,7 +95,7 @@ def ppo_update(collate_net, forward_net, opt, samples, device, rank: int = 0, wo
             old = torch.tensor([s["old_logp"] for s in mb], device=device)
             advn = torch.tensor([s["adv_n"] for s in mb], device=device)
             ret = torch.tensor([s["ret"] for s in mb], device=device)
-            ratio = (logp - old).clamp(-40.0, 40.0).exp()
+            ratio = (logp - old).clamp(-40.0, 40.0).exp().clamp(1e-8, 10.0)  # bound A<0 ratio hole
             s1 = ratio * advn
             s2 = torch.clamp(ratio, 1 - CLIP, 1 + CLIP) * advn
             pi_loss = -torch.min(s1, s2).mean()
