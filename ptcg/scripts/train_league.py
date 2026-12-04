@@ -76,11 +76,17 @@ def play_matchup(net_a, net_b, deck_a, deck_b, device, n_games, max_dec):
             else:
                 sb.append(feats)
             try:
-                obs, done, winner, _, _ = game.step(idx)
+                res = game.step(idx)
+            obs = res.obs
+            done = res.done
+            winner = res.winner
             except (IndexError, ValueError):
                 idx = [0]  # fallback: first option is always valid
                 try:
-                    obs, done, winner, _, _ = game.step(idx)
+                    res = game.step(idx)
+            obs = res.obs
+            done = res.done
+            winner = res.winner
                 except Exception:
                     break
             decisions += 1
