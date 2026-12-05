@@ -214,7 +214,7 @@ def main():
             compute_old_logp(policies[pi], s, device)
             compute_gae(s)
             st = ppo_update(policies[pi], optims[pi], s, device, args.epochs, args.minibatch)
-            print(f"  policy {pi}: steps={st.get("steps", 0)}", flush=True)
+            print(f"  policy {pi}: steps={st.get('steps', 0)}", flush=True)
 
         dt = time.time() - t0
         rec = dict(round=rnd, secs=round(dt,1), games=total_games)
