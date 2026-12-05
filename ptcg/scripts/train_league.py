@@ -65,7 +65,9 @@ def play_matchup(net_a, net_b, deck_a, deck_b, device, n_games, max_dec):
             b = {k: v.to(device) for k, v in b.items()}
             with torch.no_grad():
                 logits, value, _ = net._forward(b)
-                probs = torch.softmax(logits, dim=-1)[0]
+                ov = torch.zeros(logits.shape[1], dtype=torch.bool, device=logits.device)
+                ov[:int(b["n_opt"][0])] = True
+                probs = torch.softmax(logits.masked_fill(~ov, -1e9), dim=-1)[0]
             n_opt = min(int(b["max_count"][0]), int(feats["n_opt"]))
             k = max(1, n_opt)
             idx = torch.topk(probs, k).indices.tolist()
@@ -75,10 +77,13 @@ def play_matchup(net_a, net_b, deck_a, deck_b, device, n_games, max_dec):
                 sa.append(feats)
             else:
                 sb.append(feats)
-            res = game.step(idx)
-            obs = res.obs
-            done = res.done
-            winner = res.winner
+            try:
+                res = game.step(idx)
+                obs = res.obs
+                done = res.done
+                winner = res.winner
+            except (IndexError, ValueError):
+                pass
             decisions += 1
             if done:
                 r = 1.0 if winner == 0 else (-1.0 if winner == 1 else 0.0)
@@ -134,7 +139,7 @@ def ppo_update(net, opt, samples, device, epochs=2, minibatch=256):
             logp_all = F.log_softmax(logits, dim=-1)
             idx_t = batch["action_idx"]
             logp_taken = logp_all.gather(1, idx_t.clamp(0, logp_all.shape[1]-1))
-            logp = logp_taken.sum(-1) / max(idx_t.ne(-1).sum(-1), 1).clamp(min=1)
+            logp = logp_taken.sum(-1) / idx_t.ne(-1).sum(-1).clamp(min=1)
             old = torch.tensor([s.get("old_logp", 0.0) for s in mb], device=device)
             advn = torch.tensor([s["adv_n"] for s in mb], device=device)
             ret = torch.tensor([s["ret"] for s in mb], device=device)
@@ -209,7 +214,7 @@ def main():
             compute_old_logp(policies[pi], s, device)
             compute_gae(s)
             st = ppo_update(policies[pi], optims[pi], s, device, args.epochs, args.minibatch)
-            print(f"  policy {pi}: steps={st[chr(115)+chr(116)+chr(101)+chr(112)+chr(115)]}", flush=True)
+            print(f"  policy {pi}: steps={st.get("steps", 0)}", flush=True)
 
         dt = time.time() - t0
         rec = dict(round=rnd, secs=round(dt,1), games=total_games)
