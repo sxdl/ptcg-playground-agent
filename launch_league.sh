@@ -10,7 +10,7 @@ python -m ptcg.scripts.train_league \
   --games-per-matchup 8 \
   --runners "${RUNNERS:-88}" \
   --devices "${DEVICES:-0,1,2,3,4,5,6,7}" \
-  --rounds 100 \
+  --rounds "${ROUNDS:-100}" \
   --epochs 2 \
   --minibatch 256 \
   --lr 1e-4 \

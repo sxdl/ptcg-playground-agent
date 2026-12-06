@@ -116,6 +116,7 @@ class Rollout:
     unresolved: int = 0
     inference_secs: float = 0.0
     forward_secs: float = 0.0
+    collate_secs: float = 0.0
     pipe_wait_secs: float = 0.0
     pipe_io_secs: float = 0.0
 
@@ -151,6 +152,7 @@ class Rollout:
                     mean_batch_size=round(requests / max(batches, 1), 3),
                     inference_secs=round(self.inference_secs, 3),
                     forward_and_transfer_secs=round(self.forward_secs, 3),
+                    collate_secs=round(self.collate_secs, 3),
                     pipe_wait_secs=round(self.pipe_wait_secs, 3),
                     pipe_io_secs=round(self.pipe_io_secs, 3))
 
@@ -285,12 +287,13 @@ class League:
             if not requests:
                 continue
             start = time.perf_counter()
-            results, forward_secs = infer(
+            results, forward_secs, collate_secs = infer(
                 device_idx, {policy: [feats for _, _, feats in group]
                              for policy, group in requests.items()}
             )
             rollout.inference_secs += time.perf_counter() - start
             rollout.forward_secs += forward_secs
+            rollout.collate_secs += collate_secs
             rollout.inference_waves += 1
             for policy, group in requests.items():
                 actions, values, logps = results[policy]

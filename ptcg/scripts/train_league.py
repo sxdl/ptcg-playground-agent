@@ -85,7 +85,7 @@ def infer_actions(nets, device, requests, rng):
 
     start = time.perf_counter()
     outputs = []
-    model_inputs = ("global", "token_feat", "token_cid", "token_mask", "opt_feat", "opt_cid")
+    collate_secs = 0.0
     with torch.inference_mode():
         for policy, samples in requests.items():
             # Match the model option cap and preserve legal empty actions.
@@ -95,8 +95,10 @@ def infer_actions(nets, device, requests, rng):
                     raise ValueError(f"cannot encode {sample['min_count']} required selections "
                                      f"among {sample['n_opt']} encoded options")
             net = nets[policy]
-            batch = net.collate(samples)
-            batch = {key: batch[key].to(device, non_blocking=True) for key in model_inputs}
+            collate_start = time.perf_counter()
+            batch = net.collate_inputs(samples)
+            collate_secs += time.perf_counter() - collate_start
+            batch = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
             logits, values, _ = net(batch)
             outputs.append(torch.cat((logits.float(), values.float()[:, None]), dim=1))
         # Enqueue all available policy batches before synchronizing this device.
@@ -110,7 +112,7 @@ def infer_actions(nets, device, requests, rng):
         actions, logps = sample_actions(rows[:, :-1], samples, rng)
         results[policy] = actions, rows[:, -1].tolist(), logps
         offset += len(samples)
-    return results, forward_done - start
+    return results, forward_done - start, collate_secs
 
 
 def ppo_update(net, optimizer, samples, device, epochs, minibatch):
@@ -161,6 +163,31 @@ def ppo_update(net, optimizer, samples, device, epochs, minibatch):
         if steps:
             stats = dict(zip(stats, (totals / steps).cpu().tolist()))
     return dict(stats, steps=steps, skipped_minibatches=skipped)
+
+
+def log_text(path, message, *, details=()):
+    print(message, flush=True)
+    with path.open("a", encoding="utf-8") as log:
+        log.write(message + "\n")
+        for line in details:
+            log.write(line + "\n")
+
+
+def round_details(summary, policies):
+    yield "  Device   Games  Policy batches  Batch avg/max  Dec/wave  Collate(s)  Forward+copy(s)  Pipe wait/I/O(s)"
+    for device, info in summary["inference"].items():
+        per_wave = info["requests"] / max(info["inference_waves"], 1)
+        forward = info["forward_and_transfer_secs"] - info["collate_secs"]
+        yield (f"  {device:7} {info['games']:6,} {info['batches']:15,}  "
+               f"{info['mean_batch_size']:8.2f}/{info['max_batch_size']:<3} {per_wave:9.2f}  "
+               f"{info['collate_secs']:10.2f} {forward:16.2f}  "
+               f"{info['pipe_wait_secs']:8.2f}/{info['pipe_io_secs']:.2f}")
+    yield "  ID  Wins Loss Draw Stall Other   Reward  Return  Samples   Pi loss    V loss       KL  Archetype"
+    for p in policies:
+        yield (f"  {p['policy']:02d}  {p['wins']:4} {p['losses']:4} {p['draws']:4} {p['stalls']:5} "
+               f"{p['unresolved']:5} {p['reward_mean']:+8.3f} {p['mean_return']:+7.3f}  "
+               f"{p['samples']:7,}  {p['pi_loss']:+8.4f}  {p['v_loss']:8.4f}  "
+               f"{p['approx_kl']:7.4f}  {p['archetype'] or ''}")
 
 
 def main():
@@ -226,6 +253,7 @@ def main():
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "log.jsonl"
+    text_path = run_dir / "train.log"
     if any(run_dir.glob("policy_*_r*.pt")):
         parser.error(f"{run_dir} contains league checkpoints. Choose a fresh --run-dir.")
     try:
@@ -242,7 +270,13 @@ def main():
                       runners_per_device=[league.runner_groups.count(i) for i in range(len(devices))],
                       policy_count=n, matchup_count=len(league.matchups), games_per_round=expected_games,
                       cpu_affinity_count=available_cpus())
-    print(json.dumps(dict(event="start", **run_config)), flush=True)
+    groups = ", ".join(f"{device}={count}" for device, count in
+                       zip(devices, run_config["runners_per_device"]))
+    log_text(text_path, f"Stage 2 | {n} policies | {league.runner_count} runners ({groups}) | "
+                        f"{len(league.matchups)} matchups | {expected_games:,} games/round | {args.rounds} rounds",
+             details=(f"  Checkpoint: {args.init_ckpt}",
+                      f"  CPU affinity: {run_config['cpu_affinity_count']} logical CPUs; "
+                      f"batch wait: {args.batch_wait_ms:g} ms; minibatch: {args.minibatch}; epochs: {args.epochs}"))
 
     with league, ThreadPoolExecutor(max_workers=len(devices)) as pool:
         for rnd in range(1, args.rounds + 1):
@@ -252,11 +286,16 @@ def main():
                     net.eval()
 
             def progress(rollouts):
-                inference = {device: r.live_inference_summary() for device, r in zip(devices, rollouts)}
-                print(json.dumps(dict(event="rollout", round=rnd, games=sum(r.games for r in rollouts),
-                                      expected_games=expected_games,
-                                      decisions=sum(r.requests for r in rollouts), inference=inference,
-                                      secs=round(time.perf_counter() - start, 1))), flush=True)
+                elapsed = time.perf_counter() - start
+                games = sum(r.games for r in rollouts)
+                decisions = sum(r.requests for r in rollouts)
+                batches = sum(r.batches for r in rollouts)
+                waves = sum(r.inference_waves for r in rollouts)
+                log_text(text_path, f"R{rnd:03d}/{args.rounds} rollout | {games:,}/{expected_games:,} games "
+                         f"({games / expected_games:.1%}) | {games / elapsed:.1f} games/s | "
+                         f"{decisions / elapsed:,.0f} decisions/s | "
+                         f"{decisions / max(batches, 1):.2f} decisions/policy batch | "
+                         f"{decisions / max(waves, 1):.2f} decisions/wave | {elapsed:.1f}s")
 
             rollouts = league.collect(pool, infer, progress)
             rollout_done = time.perf_counter()
@@ -297,6 +336,7 @@ def main():
                                           device, args.epochs, args.minibatch)
                 return stats
 
+            log_text(text_path, f"R{rnd:03d}/{args.rounds} PPO | {n} policies, {decisions:,} samples")
             ppo_start = time.perf_counter()
             for results in pool.map(update, range(len(devices))):
                 for i, stats in results.items():
@@ -342,7 +382,11 @@ def main():
                 if rnd == 1:
                     record["run_config"] = run_config
                 log.write(json.dumps(record, allow_nan=False) + "\n")
-            print(json.dumps(dict(event="round", **summary)), flush=True)
+            log_text(text_path, f"R{rnd:03d}/{args.rounds} complete | {games:,} games, {decisions:,} decisions | "
+                     f"rollout {elapsed:.1f}s, PPO {summary['ppo_secs']:.1f}s, total {round_secs:.1f}s | "
+                     f"{summary['round_samples_per_sec']:,.0f} decisions/s end-to-end | "
+                     f"draws {summary['draws']}, stalls {summary['stalls']}, unresolved {summary['unresolved']}",
+                     details=round_details(summary, policy_records))
 
 
 if __name__ == "__main__":
