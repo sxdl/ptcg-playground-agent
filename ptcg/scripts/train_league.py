@@ -203,7 +203,6 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--run-dir", default="runs/league")
     parser.add_argument("--runners", default="auto", help="auto or a fixed total runner count")
-    parser.add_argument("--max-runners", type=int, help="pool cap for automatic runner tuning")
     parser.add_argument("--devices", default="auto", help="auto, cpu, or comma-separated CUDA indices")
     parser.add_argument("--max-decisions", type=int, default=1000)
     parser.add_argument("--batch-wait-ms", type=float, default=0.5)
@@ -215,10 +214,8 @@ def main():
         parser.error("--batch-wait-ms must be finite and nonnegative")
     automatic = args.runners == "auto"
     if automatic:
-        capacity = runner_budget() if args.max_runners is None else args.max_runners
+        capacity = runner_budget()
     else:
-        if args.max_runners is not None:
-            parser.error("--max-runners requires --runners auto")
         try:
             capacity = int(args.runners)
         except ValueError:
@@ -252,23 +249,27 @@ def main():
     if n != args.n_policies:
         parser.error(f"requested {args.n_policies} policies but the deck pool provides {n}")
     matchup_count = n * (n - 1) // 2
-    if automatic and args.max_runners is None:
+    if automatic:
         capacity = max(capacity, min(len(devices), matchup_count))
-    capacity = min(capacity, matchup_count * args.games_per_matchup)
+    runner_limit = matchup_count * args.games_per_matchup
+    capacity = min(capacity, runner_limit)
     device_count = min(len(devices), capacity, matchup_count)
     if os.name == "nt":
         # Windows multiprocessing waits on all of a device's pipe handles at once.
         windows_capacity = 60 * device_count
         if automatic:
-            capacity = min(capacity, windows_capacity)
+            runner_limit = min(runner_limit, windows_capacity)
+            capacity = min(capacity, runner_limit)
         elif capacity > windows_capacity:
             parser.error("Windows supports up to 60 runner pipes per device")
     if automatic:
         capacity = capacity // device_count * device_count
+        runner_limit = runner_limit // device_count * device_count
     league = League([d["cards"] for d in decks], devices, capacity, args.games_per_matchup,
-                    args.max_decisions, args.batch_wait_ms)
+                    args.max_decisions, args.batch_wait_ms,
+                    runner_limit=runner_limit if automatic else capacity)
     devices = league.devices
-    tuner = RunnerTuner(league.runner_count, len(devices)) if automatic else None
+    tuner = RunnerTuner(capacity, len(devices), limit=runner_limit) if automatic else None
     if tuner:
         league.set_active_runners(tuner.target)
     state = torch.load(args.init_ckpt, map_location="cpu")["model"]
@@ -300,13 +301,13 @@ def main():
         return infer_actions(replicas[device_idx], devices[device_idx], requests, rngs[device_idx])
 
     run_config = dict(args=vars(args), devices=devices, runners=sum(league.targets),
-                      runner_pool=league.runner_count, runners_per_device=list(league.targets),
+                      runner_pool=sum(league.targets), runners_per_device=list(league.targets),
                       runner_candidates=list(tuner.candidates) if tuner else [],
                       policy_count=n, matchup_count=len(league.matchups), games_per_round=expected_games,
                       cpu_affinity_count=available_cpus())
     groups = ", ".join(f"{device}={count}" for device, count in
                        zip(devices, run_config["runners_per_device"]))
-    log_text(text_path, f"Stage 2 | {n} policies | {sum(league.targets)}/{league.runner_count} runners ({groups}) | "
+    log_text(text_path, f"Stage 2 | {n} policies | {sum(league.targets)} initial runners ({groups}) | "
                         f"{len(league.matchups)} matchups | {expected_games:,} games/round | {args.rounds} rounds",
              details=(f"  Checkpoint: {args.init_ckpt}",
                       f"  Policy metrics: {policy_dir / 'policy_*.csv'}",
@@ -419,6 +420,7 @@ def main():
                            draws=sum(r.draws for r in rollouts), stalls=sum(r.stalls for r in rollouts),
                            unresolved=sum(r.unresolved for r in rollouts),
                            selected_runners=sum(league.targets),
+                           runner_pool=len(league.runners),
                            runner_trials={r: round(rate, 1) for r, rate in tuner.measurements.items()}
                            if tuner else {},
                            inference={device: r.inference_summary() for device, r in zip(devices, rollouts)})

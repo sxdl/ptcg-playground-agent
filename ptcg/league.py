@@ -1,6 +1,7 @@
 """Persistent game runners and per-device Stage 2 rollout collection."""
 from __future__ import annotations
 
+import errno
 import itertools
 import multiprocessing as mp
 import os
@@ -21,9 +22,7 @@ def available_cpus():
     return count() or 1
 
 
-def runner_budget():
-    """Reserve CPU capacity for inference dispatch, training, and system work."""
-    cpus = available_cpus()
+def cgroup_directories():
     root = Path("/sys/fs/cgroup")
     try:
         path = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
@@ -36,6 +35,13 @@ def runner_budget():
     for directory in (group, *group.parents):
         if not directory.is_relative_to(root):
             break
+        yield directory
+
+
+def runner_budget():
+    """Seed the search from the CPU budget, accounting for a Linux CPU quota."""
+    cpus = available_cpus()
+    for directory in cgroup_directories():
         try:
             quota, period = (directory / "cpu.max").read_text().split()
         except OSError:
@@ -45,13 +51,36 @@ def runner_budget():
     return max(1, cpus - (cpus + 15) // 16)
 
 
+def growth_memory_available(runners, additional):
+    """Compare projected worker RSS to available memory on Linux."""
+    if not runners or not Path("/proc/meminfo").is_file():
+        return True
+    try:
+        pid = runners[0][1].pid
+        pages = int(Path(f"/proc/{pid}/statm").read_text().split()[1])
+        worker_bytes = pages * os.sysconf("SC_PAGE_SIZE")
+        free = next(int(line.split()[1]) * 1024 for line in
+                    Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return True
+    for directory in cgroup_directories():
+        try:
+            limit = (directory / "memory.max").read_text().strip()
+            if limit != "max":
+                free = min(free, int(limit) - int((directory / "memory.current").read_text()))
+        except (OSError, ValueError):
+            continue
+    return free >= (additional + 1) * worker_bytes
+
+
 class RunnerTuner:
     """Compare steady-state decision rates while all devices have work."""
 
-    def __init__(self, capacity, devices, settle_secs=10, sample_secs=20):
+    def __init__(self, capacity, devices, settle_secs=10, sample_secs=20, *, limit=None):
         maximum = capacity // devices
         levels = (max(1, 3 * maximum // 4), maximum, max(1, maximum // 2))
         self.devices = devices
+        self.limit = capacity if limit is None else limit
         self.refinements = 0
         self.candidates = tuple(dict.fromkeys(level * devices for level in levels))
         self.selected = self.target = self.candidates[0]
@@ -70,8 +99,9 @@ class RunnerTuner:
         self.measurements = {}
         self.refinements = 2
         if (round_idx - 1) % 5 == 0:
-            self.remaining = deque((self.selected, *(r for r in self.candidates if r != self.selected)))
-            if len(self.remaining) > 1:
+            self.remaining = deque((self.selected, *(r for r in self.candidates
+                                                     if r != self.selected and r <= self.limit)))
+            if len(self.remaining) > 1 or self.selected < self.limit:
                 self._try_next()
             else:
                 self.remaining.clear()
@@ -99,6 +129,15 @@ class RunnerTuner:
         self.remaining.append(candidate * self.devices)
         self.refinements -= 1
 
+    def _grow(self):
+        highest = max(self.measurements)
+        rate = self.measurements[highest]
+        others = [value for count, value in self.measurements.items() if count != highest]
+        if highest < self.limit and rate > 0 and (not others or rate >= 1.02 * max(others)):
+            width = highest // self.devices
+            step = max(1, (width + 3) // 4) * self.devices
+            self.remaining.append(min(highest + step, self.limit))
+
     def observe(self, now, decisions, saturated, near_end):
         if not self.tuning:
             return None
@@ -122,8 +161,10 @@ class RunnerTuner:
         measured = self.remaining.popleft()
         rate = (decisions - first) / elapsed
         self.measurements[measured] = rate
-        if not self.remaining and self.refinements:
-            self._refine()
+        if not self.remaining:
+            self._grow()
+            if not self.remaining and self.refinements:
+                self._refine()
         if self.remaining:
             self._try_next()
             next_step = f"testing {self.target} runners"
@@ -232,6 +273,7 @@ class Rollout:
     batches: int = 0
     inference_waves: int = 0
     active_runners: int = 0
+    queued_games: int = 0
     peak_runners: int = 0
     stalls: int = 0
     draws: int = 0
@@ -286,36 +328,43 @@ class Rollout:
 
 
 class League:
-    def __init__(self, decks, devices, runners, games_per_matchup, max_decisions, batch_wait_ms):
+    def __init__(self, decks, devices, runners, games_per_matchup, max_decisions, batch_wait_ms,
+                 *, runner_limit=None):
         self.decks = decks
         self.matchups = list(itertools.combinations(range(len(decks)), 2))
         self.runner_count = min(runners, len(self.matchups) * games_per_matchup)
         self.devices = devices[:min(self.runner_count, len(self.matchups))]
-        self.runner_groups = [i % len(self.devices) for i in range(self.runner_count)]
+        self.runner_limit = self.runner_count if runner_limit is None else runner_limit
         self.set_active_runners(self.runner_count)
         self.games_per_matchup = games_per_matchup
         self.max_decisions = max_decisions
         self.batch_wait = batch_wait_ms / 1000
         self.runners = []
+        self.context = mp.get_context("spawn")
 
     def set_active_runners(self, count):
-        groups = self.runner_groups[:count]
-        self.targets = tuple(groups.count(i) for i in range(len(self.devices)))
+        if not len(self.devices) <= count <= self.runner_limit:
+            raise ValueError(f"invalid runner target: {count}")
+        per_device, extra = divmod(count, len(self.devices))
+        self.targets = tuple(per_device + (i < extra) for i in range(len(self.devices)))
+
+    def _spawn_runner(self):
+        parent, child = self.context.Pipe()
+        try:
+            proc = self.context.Process(target=run_runner, args=(child, self.decks, self.max_decisions))
+            proc.start()
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        self.runners.append((parent, proc))
+        return parent
 
     def __enter__(self):
-        ctx = mp.get_context("spawn")
         try:
-            for _ in range(self.runner_count):
-                parent, child = ctx.Pipe()
-                try:
-                    proc = ctx.Process(target=run_runner, args=(child, self.decks, self.max_decisions))
-                    proc.start()
-                except BaseException:
-                    parent.close()
-                    raise
-                finally:
-                    child.close()
-                self.runners.append((parent, proc))
+            for _ in range(sum(self.targets)):
+                self._spawn_runner()
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -333,18 +382,39 @@ class League:
         self.runners.clear()
 
     def assign(self):
-        connections = [[] for _ in self.devices]
-        for (conn, _), group in zip(self.runners, self.runner_groups):
-            connections[group].append(conn)
+        connections = [deque() for _ in self.devices]
+        for index, (conn, _) in enumerate(self.runners):
+            connections[index % len(self.devices)].append(conn)
         return connections
+
+    def _apply_trial(self, tuner, connections, on_tuning):
+        additional = tuner.target - len(self.runners)
+        if additional > 0 and not growth_memory_available(self.runners, additional):
+            tuner.limit = len(self.runners) // len(self.devices) * len(self.devices)
+            tuner.finish()
+            self.set_active_runners(tuner.target)
+            on_tuning(f"insufficient memory to grow the pool; continuing with {tuner.selected} runners")
+            return
+        try:
+            while len(self.runners) < tuner.target:
+                group = len(self.runners) % len(self.devices)
+                connections[group].append(self._spawn_runner())
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOSPC):
+                raise
+            tuner.limit = len(self.runners) // len(self.devices) * len(self.devices)
+            tuner.finish()
+            on_tuning(f"could not grow the runner pool ({exc}); continuing with {tuner.selected} runners")
+        self.set_active_runners(tuner.target)
 
     def collect(self, executor, infer, progress, tuner=None, on_tuning=None):
         stop = threading.Event()
         matchups = deque(self.matchups)
         rollouts = [Rollout() for _ in self.devices]
+        connections = self.assign()
         futures = [
             executor.submit(self._collect_device, conns, matchups, infer, i, rollout, stop)
-            for i, (conns, rollout) in enumerate(zip(self.assign(), rollouts))
+            for i, (conns, rollout) in enumerate(zip(connections, rollouts))
         ]
         pending = set(futures)
         progress_due = time.perf_counter() + 10
@@ -357,12 +427,13 @@ class League:
                 now = time.perf_counter()
                 if pending and tuner and tuner.tuning:
                     active = tuple(r.active_runners for r in rollouts)
-                    near_end = len(matchups) * self.games_per_matchup < sum(self.targets)
+                    queued = len(matchups) * self.games_per_matchup + sum(r.queued_games for r in rollouts)
+                    near_end = queued < sum(self.targets)
                     event = tuner.observe(now, sum(r.requests for r in rollouts),
                                           active == self.targets, near_end)
                     if event:
-                        self.set_active_runners(tuner.target)
                         on_tuning(event)
+                        self._apply_trial(tuner, connections, on_tuning)
                 if pending and now >= progress_due:
                     progress(rollouts)
                     progress_due = now + 10
@@ -372,11 +443,10 @@ class League:
             raise
         return rollouts
 
-    def _collect_device(self, conns, matchups, infer, device_idx, rollout, stop):
+    def _collect_device(self, idle, matchups, infer, device_idx, rollout, stop):
         active = set()
-        idle = deque(conns)
         jobs = deque()
-        trajectories = {conn: [] for conn in conns}
+        trajectories = {}
 
         def dispatch():
             limit = self.targets[device_idx]
@@ -392,8 +462,10 @@ class League:
                 conn = idle.popleft()
                 conn.send(jobs.popleft())
                 active.add(conn)
+                trajectories[conn] = []
             rollout.active_runners = len(active)
             rollout.peak_runners = max(rollout.peak_runners, len(active))
+            rollout.queued_games = len(jobs)
 
         while not stop.is_set():
             dispatch()
@@ -427,8 +499,7 @@ class League:
                     seat, policy, feats = payload
                     requests.setdefault(policy, []).append((conn, seat, feats))
                 elif kind == "game":
-                    rollout.finish_game(trajectories[conn], *payload)
-                    trajectories[conn].clear()
+                    rollout.finish_game(trajectories.pop(conn), *payload)
                     active.remove(conn)
                     idle.append(conn)
                 else:
