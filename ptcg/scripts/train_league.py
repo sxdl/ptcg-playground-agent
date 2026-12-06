@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ptcg.league import League, Outcomes, RunnerTuner, available_cpus, runner_budget
+from ptcg.league_metrics import write_policy_csv
 
 # Spawned engine runners import the entry point. Load Torch only in the parent.
 
@@ -285,8 +286,9 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "log.jsonl"
     text_path = run_dir / "train.log"
-    if any(run_dir.glob("policy_*_r*.pt")):
-        parser.error(f"{run_dir} contains league checkpoints. Choose a fresh --run-dir.")
+    policy_dir = run_dir / "policies"
+    if any(run_dir.glob("policy_*_r*.pt")) or any(policy_dir.glob("policy_*.csv")):
+        parser.error(f"{run_dir} contains league checkpoints or policy metrics. Choose a fresh --run-dir.")
     try:
         log_path.touch(exist_ok=False)
     except FileExistsError:
@@ -307,9 +309,11 @@ def main():
     log_text(text_path, f"Stage 2 | {n} policies | {sum(league.targets)}/{league.runner_count} runners ({groups}) | "
                         f"{len(league.matchups)} matchups | {expected_games:,} games/round | {args.rounds} rounds",
              details=(f"  Checkpoint: {args.init_ckpt}",
+                      f"  Policy metrics: {policy_dir / 'policy_*.csv'}",
                       f"  CPU affinity: {run_config['cpu_affinity_count']} logical CPUs; "
                       f"batch wait: {args.batch_wait_ms:g} ms; minibatch: {args.minibatch}; epochs: {args.epochs}"))
 
+    training_start = time.perf_counter()
     with league, ThreadPoolExecutor(max_workers=len(devices)) as pool:
         for rnd in range(1, args.rounds + 1):
             start = time.perf_counter()
@@ -381,8 +385,10 @@ def main():
                 device = devices[device_idx]
                 for i in range(device_idx, n, len(devices)):
                     net = replicas[device_idx][i].train()
+                    update_start = time.perf_counter()
                     stats[i] = ppo_update(net, optimizers[i], per_policy[i],
                                           device, args.epochs, args.minibatch)
+                    stats[i]["ppo_secs"] = round(time.perf_counter() - update_start, 3)
                 return stats
 
             log_text(text_path, f"R{rnd:03d}/{args.rounds} PPO | {n} policies, {decisions:,} samples")
@@ -425,7 +431,9 @@ def main():
                     temporary_path.replace(path)
             finished = time.perf_counter()
             round_secs = finished - start
-            summary.update(secs=round(round_secs, 3), round_games_per_sec=games / round_secs,
+            elapsed_secs = round(finished - training_start, 3)
+            summary.update(secs=round(round_secs, 3), elapsed_secs=elapsed_secs,
+                           round_games_per_sec=games / round_secs,
                            round_samples_per_sec=decisions / round_secs,
                            checkpoint_secs=round(finished - sync_done, 3))
             with log_path.open("a", encoding="utf-8") as log:
@@ -434,6 +442,9 @@ def main():
                 if rnd == 1:
                     record["run_config"] = run_config
                 log.write(json.dumps(record, allow_nan=False) + "\n")
+            for policy in policy_records:
+                row = dict(policy, round=rnd, elapsed_secs=elapsed_secs)
+                write_policy_csv(policy_dir, [row], append=True)
             log_text(text_path, f"R{rnd:03d}/{args.rounds} complete | {games:,} games, {decisions:,} decisions | "
                      f"rollout {elapsed:.1f}s, PPO {summary['ppo_secs']:.1f}s, total {round_secs:.1f}s | "
                      f"{summary['round_samples_per_sec']:,.0f} decisions/s end-to-end | "

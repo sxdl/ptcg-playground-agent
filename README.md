@@ -63,6 +63,17 @@ torchrun --nproc_per_node=8 -m ptcg.scripts.train \
   --iters 100000 --arena-every 50 --save-every 50 --run-dir runs/stage1
 ```
 
+Stage 2 每轮更新 `<run-dir>/policies/policy_00.csv` 等文件。每个编号对应训练中的一个 policy，即使两套牌组属于同一 archetype。CSV 包括赛果与 reward、平均 return、价值估计、PPO 指标和耗时。
+
+绘图工具也可以读取已有训练目录中的 `log.jsonl`。省略 `--policy` 会为所有 policy 输出图表，默认保存到训练目录的 `plots/`。
+
+```bash
+pip install '.[plot]'
+python -m ptcg.scripts.plot_league runs/league_stage2_parallel --policy 0 --policy 5
+# 从已有日志导出每个 policy 的 CSV，无需 Matplotlib
+python -m ptcg.scripts.plot_league runs/league_stage2_parallel --format csv
+```
+
 Arena 评估：
 ```bash
 uv run --no-sync python -m ptcg.scripts.arena --ckpt runs/stage1/ckpt_best.pt --games 200 --vs random

@@ -7,6 +7,7 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.4"]
+plot = ["matplotlib>=3.6"]
 
 [tool.setuptools]
 packages = ["ptcg", "ptcg.envs", "ptcg.agents", "ptcg.scripts"]
