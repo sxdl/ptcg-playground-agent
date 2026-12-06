@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -250,8 +251,17 @@ def main():
     if n != args.n_policies:
         parser.error(f"requested {args.n_policies} policies but the deck pool provides {n}")
     matchup_count = n * (n - 1) // 2
+    if automatic and args.max_runners is None:
+        capacity = max(capacity, min(len(devices), matchup_count))
     capacity = min(capacity, matchup_count * args.games_per_matchup)
     device_count = min(len(devices), capacity, matchup_count)
+    if os.name == "nt":
+        # Windows multiprocessing waits on all of a device's pipe handles at once.
+        windows_capacity = 60 * device_count
+        if automatic:
+            capacity = min(capacity, windows_capacity)
+        elif capacity > windows_capacity:
+            parser.error("Windows supports up to 60 runner pipes per device")
     if automatic:
         capacity = capacity // device_count * device_count
     league = League([d["cards"] for d in decks], devices, capacity, args.games_per_matchup,

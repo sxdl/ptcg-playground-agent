@@ -17,7 +17,8 @@ from pathlib import Path
 def available_cpus():
     if hasattr(os, "sched_getaffinity"):
         return len(os.sched_getaffinity(0))
-    return os.cpu_count() or 1
+    count = getattr(os, "process_cpu_count", os.cpu_count)
+    return count() or 1
 
 
 def runner_budget():
@@ -41,16 +42,17 @@ def runner_budget():
             continue
         if quota != "max":
             cpus = min(cpus, max(1, int(quota) // int(period)))
-    return max(1, cpus - 4)
+    return max(1, cpus - (cpus + 15) // 16)
 
 
 class RunnerTuner:
     """Compare steady-state decision rates while all devices have work."""
 
     def __init__(self, capacity, devices, settle_secs=10, sample_secs=20):
-        initial = min(11, capacity // devices)
         maximum = capacity // devices
-        levels = (initial, min(initial + 2, maximum), maximum, max(1, initial - 2))
+        levels = (max(1, 3 * maximum // 4), maximum, max(1, maximum // 2))
+        self.devices = devices
+        self.refinements = 0
         self.candidates = tuple(dict.fromkeys(level * devices for level in levels))
         self.selected = self.target = self.candidates[0]
         self.settle_secs = settle_secs
@@ -66,6 +68,7 @@ class RunnerTuner:
 
     def begin(self, round_idx):
         self.measurements = {}
+        self.refinements = 2
         if (round_idx - 1) % 5 == 0:
             self.remaining = deque((self.selected, *(r for r in self.candidates if r != self.selected)))
             if len(self.remaining) > 1:
@@ -76,6 +79,25 @@ class RunnerTuner:
     def _try_next(self):
         self.target = self.remaining[0]
         self.ready_since = self.sample_start = None
+
+    def _refine(self):
+        best = max(self.measurements, key=self.measurements.__getitem__) // self.devices
+        levels = sorted(value // self.devices for value in self.measurements)
+        index = levels.index(best)
+        neighbors = []
+        if index > 0 and best - levels[index - 1] > 1:
+            neighbors.append(levels[index - 1])
+        if index + 1 < len(levels) and levels[index + 1] - best > 1:
+            neighbors.append(levels[index + 1])
+        if neighbors:
+            neighbor = max(neighbors, key=lambda level: self.measurements[level * self.devices])
+            candidate = (best + neighbor) // 2
+        elif index == 0 and best > 1:
+            candidate = max(1, best // 2)
+        else:
+            return
+        self.remaining.append(candidate * self.devices)
+        self.refinements -= 1
 
     def observe(self, now, decisions, saturated, near_end):
         if not self.tuning:
@@ -100,6 +122,8 @@ class RunnerTuner:
         measured = self.remaining.popleft()
         rate = (decisions - first) / elapsed
         self.measurements[measured] = rate
+        if not self.remaining and self.refinements:
+            self._refine()
         if self.remaining:
             self._try_next()
             next_step = f"testing {self.target} runners"
@@ -208,7 +232,6 @@ class Rollout:
     batches: int = 0
     inference_waves: int = 0
     active_runners: int = 0
-    queued_games: int = 0
     peak_runners: int = 0
     stalls: int = 0
     draws: int = 0
@@ -313,23 +336,15 @@ class League:
         connections = [[] for _ in self.devices]
         for (conn, _), group in zip(self.runners, self.runner_groups):
             connections[group].append(conn)
-        for i, conns in enumerate(connections):
-            # Schedule each matchup's games together so concurrently active
-            # runners often use the same two policies on this device.
-            jobs = deque(
-                (matchup, game_idx)
-                for matchup in self.matchups[i::len(self.devices)]
-                for game_idx in range(self.games_per_matchup)
-            )
-            yield conns, jobs
+        return connections
 
     def collect(self, executor, infer, progress, tuner=None, on_tuning=None):
         stop = threading.Event()
-        assignments = list(self.assign())
-        rollouts = [Rollout(queued_games=len(jobs)) for _, jobs in assignments]
+        matchups = deque(self.matchups)
+        rollouts = [Rollout() for _ in self.devices]
         futures = [
-            executor.submit(self._collect_device, conns, jobs, infer, i, rollout, stop)
-            for i, ((conns, jobs), rollout) in enumerate(zip(assignments, rollouts))
+            executor.submit(self._collect_device, conns, matchups, infer, i, rollout, stop)
+            for i, (conns, rollout) in enumerate(zip(self.assign(), rollouts))
         ]
         pending = set(futures)
         progress_due = time.perf_counter() + 10
@@ -342,8 +357,7 @@ class League:
                 now = time.perf_counter()
                 if pending and tuner and tuner.tuning:
                     active = tuple(r.active_runners for r in rollouts)
-                    near_end = any(r.queued_games < target
-                                   for r, target in zip(rollouts, self.targets))
+                    near_end = len(matchups) * self.games_per_matchup < sum(self.targets)
                     event = tuner.observe(now, sum(r.requests for r in rollouts),
                                           active == self.targets, near_end)
                     if event:
@@ -358,23 +372,33 @@ class League:
             raise
         return rollouts
 
-    def _collect_device(self, conns, jobs, infer, device_idx, rollout, stop):
+    def _collect_device(self, conns, matchups, infer, device_idx, rollout, stop):
         active = set()
         idle = deque(conns)
+        jobs = deque()
         trajectories = {conn: [] for conn in conns}
 
         def dispatch():
             limit = self.targets[device_idx]
-            while jobs and len(active) < limit:
+            while len(active) < limit:
+                if not jobs:
+                    try:
+                        matchup = matchups.popleft()
+                    except IndexError:
+                        break
+                    # Claim entire matchups atomically. Faster devices pull more
+                    # work while their runners still share the same policies.
+                    jobs.extend((matchup, idx) for idx in range(self.games_per_matchup))
                 conn = idle.popleft()
                 conn.send(jobs.popleft())
                 active.add(conn)
             rollout.active_runners = len(active)
             rollout.peak_runners = max(rollout.peak_runners, len(active))
-            rollout.queued_games = len(jobs)
 
-        while (active or jobs) and not stop.is_set():
+        while not stop.is_set():
             dispatch()
+            if not active:
+                break
             wait_start = time.perf_counter()
             ready = wait_pipes(active, timeout=0.2)
             if not ready:
