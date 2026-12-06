@@ -112,10 +112,14 @@ class Rollout:
     games: int = 0
     decisions: int = 0
     requests: int = 0
+    batches: int = 0
     stalls: int = 0
     draws: int = 0
     unresolved: int = 0
     inference_secs: float = 0.0
+    forward_secs: float = 0.0
+    pipe_wait_secs: float = 0.0
+    pipe_io_secs: float = 0.0
 
     def finish_game(self, trajectory, matchup, seats, winner, decisions):
         from ptcg.envs.cg_env import STALL
@@ -142,13 +146,19 @@ class Rollout:
         for _, policy, sample in trajectory:
             self.samples.setdefault(policy, []).append(sample)
 
+    def live_inference_summary(self):
+        requests, batches = self.requests, self.batches
+        return dict(games=self.games, requests=requests, batches=batches,
+                    mean_batch_size=round(requests / max(batches, 1), 3),
+                    inference_secs=round(self.inference_secs, 3),
+                    forward_and_transfer_secs=round(self.forward_secs, 3),
+                    pipe_wait_secs=round(self.pipe_wait_secs, 3),
+                    pipe_io_secs=round(self.pipe_io_secs, 3))
+
     def inference_summary(self):
-        batches = sum(self.batch_sizes.values())
-        return dict(games=self.games, requests=self.requests, batches=batches,
-                    mean_batch_size=self.requests / max(batches, 1),
+        return dict(self.live_inference_summary(),
                     max_batch_size=max(self.batch_sizes, default=0),
-                    batch_sizes=dict(sorted(self.batch_sizes.items())),
-                    inference_secs=round(self.inference_secs, 3))
+                    batch_sizes=dict(sorted(self.batch_sizes.items())))
 
 
 class League:
@@ -217,7 +227,7 @@ class League:
                 for future in finished:
                     future.result()
                 if pending:
-                    progress(sum(r.games for r in rollouts), sum(r.requests for r in rollouts))
+                    progress(rollouts)
         except BaseException:
             stop.set()
             wait(futures)
@@ -231,8 +241,10 @@ class League:
             conn.send((matchups, self.games_per_matchup))
 
         while active and not stop.is_set():
+            wait_start = time.perf_counter()
             ready = wait_pipes(active, timeout=0.2)
             if not ready:
+                rollout.pipe_wait_secs += time.perf_counter() - wait_start
                 continue
             pending = active.difference(ready)
             # Bound coalescing latency without waiting for a slow runner.
@@ -244,12 +256,15 @@ class League:
                 pending.difference_update(more)
                 if not more or remaining <= 0:
                     break
+            rollout.pipe_wait_secs += time.perf_counter() - wait_start
             requests = {}
             for conn in ready:
+                io_start = time.perf_counter()
                 try:
                     kind, payload = conn.recv()
                 except EOFError as exc:
                     raise RuntimeError(f"runner exited during rollout on {self.devices[device_idx]}") from exc
+                rollout.pipe_io_secs += time.perf_counter() - io_start
                 if kind == "decision":
                     seat, policy, feats = payload
                     requests.setdefault(policy, []).append((conn, seat, feats))
@@ -262,11 +277,17 @@ class League:
                     raise RuntimeError(f"runner failed on {self.devices[device_idx]}:\n{payload}")
             for policy, group in requests.items():
                 start = time.perf_counter()
-                actions, values, logps = infer(device_idx, policy, [feats for _, _, feats in group])
+                actions, values, logps, forward_secs = infer(
+                    device_idx, policy, [feats for _, _, feats in group]
+                )
                 rollout.inference_secs += time.perf_counter() - start
+                rollout.forward_secs += forward_secs
                 rollout.batch_sizes[len(group)] += 1
+                rollout.batches += 1
                 rollout.requests += len(group)
+                io_start = time.perf_counter()
                 for (conn, seat, feats), action, value, logp in zip(group, actions, values, logps):
                     conn.send(action)
                     feats.update(action=action, value=value, old_logp=logp)
                     trajectories[conn].append((seat, policy, feats))
+                rollout.pipe_io_secs += time.perf_counter() - io_start

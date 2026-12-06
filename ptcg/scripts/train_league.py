@@ -28,25 +28,34 @@ def action_logits(logits, batch):
     return torch.cat((options, torch.zeros_like(options[:, :1])), dim=1)
 
 
-def sample_actions(scores, batch):
-    import torch
+def sample_actions(logits, samples, rng):
+    import numpy as np
 
-    stop = scores.shape[1] - 1
-    steps = torch.arange(stop, device=scores.device)[None, :]
-    minimum = batch["min_count"][:, None]
-    maximum = batch["max_count"][:, None]
-
-    # A Gumbel sort draws the ordered prefix without replacement. Stop becomes
-    # eligible after the mandatory prefix, using a fresh draw for the suffix.
-    options = scores[:, :stop]
-    prefix = (options - torch.empty_like(options).exponential_().log()).argsort(dim=1, descending=True)
-    selected = torch.zeros_like(options, dtype=torch.bool).scatter_(1, prefix, steps < minimum)
-    suffix_scores = scores.clone()
-    suffix_scores[:, :stop].masked_fill_(selected, -1e9)
-    suffix = (suffix_scores - torch.empty_like(scores).exponential_().log()).argsort(dim=1, descending=True)
-    picks = torch.where(steps < minimum, prefix, suffix.gather(1, (steps - minimum).clamp(min=0)))
-    before_stop = (picks != stop).cumprod(dim=1).bool()
-    return picks.masked_fill(~before_stop | (steps >= maximum), -1)
+    actions = []
+    logps = []
+    for row, sample in zip(logits, samples):
+        n_opt = int(sample["n_opt"])
+        minimum = int(sample["min_count"])
+        maximum = int(sample["max_count"])
+        if not np.isfinite(row[:n_opt]).all():
+            raise FloatingPointError("non-finite rollout action logits")
+        # The final entry is the stop action. Sample ordered choices without
+        # replacement and accumulate the same conditional logp used in PPO.
+        scores = np.empty(n_opt + 1, dtype=np.float64)
+        scores[:n_opt] = row[:n_opt]
+        action = []
+        logp = 0.0
+        for step in range(maximum):
+            scores[n_opt] = 0.0 if step >= minimum else -np.inf
+            choice = int((scores + rng.gumbel(size=scores.shape)).argmax())
+            logp += scores[choice] - np.logaddexp.reduce(scores)
+            if choice == n_opt:
+                break
+            action.append(choice)
+            scores[choice] = -np.inf
+        actions.append(action)
+        logps.append(float(logp))
+    return actions, logps
 
 
 def action_logp(scores, picks, batch):
@@ -71,7 +80,7 @@ def action_logp(scores, picks, batch):
     return joint, (entropy * active).sum(dim=1) / active.sum(dim=1).clamp(min=1)
 
 
-def infer_actions(net, device, samples):
+def infer_actions(net, device, samples, rng):
     import torch
 
     # Match the model's option cap and preserve empty actions allowed by the engine.
@@ -80,17 +89,17 @@ def infer_actions(net, device, samples):
         if sample["min_count"] > sample["max_count"]:
             raise ValueError(f"cannot encode {sample['min_count']} required selections "
                              f"among {sample['n_opt']} encoded options")
-    with torch.no_grad():
-        batch = action_batch(net, samples, device)
+    start = time.perf_counter()
+    with torch.inference_mode():
+        batch = net.collate(samples)
+        model_inputs = ("global", "token_feat", "token_cid", "token_mask", "opt_feat", "opt_cid")
+        batch = {key: batch[key].to(device, non_blocking=True) for key in model_inputs}
         logits, values, _ = net(batch)
-        scores = action_logits(logits, batch)
-        picks = sample_actions(scores, batch)
-        width = max(s["max_count"] for s in samples)
-        picks = picks[:, :width]
-        logps, _ = action_logp(scores, picks, batch)
-        actions = [[x for x in row if x >= 0] for row in picks.cpu().tolist()]
-        values, logps = torch.stack((values, logps)).cpu().tolist()
-    return actions, values, logps
+        output = torch.cat((logits.float(), values.float()[:, None]), dim=1).cpu().numpy()
+    forward_done = time.perf_counter()
+    actions, logps = sample_actions(output[:, :-1], samples, rng)
+    values = output[:, -1].tolist()
+    return actions, values, logps, forward_done - start
 
 
 def ppo_update(net, optimizer, samples, device, epochs, minibatch):
@@ -164,6 +173,7 @@ def main():
     if not 0 <= args.batch_wait_ms < float("inf"):
         parser.error("--batch-wait-ms must be finite and nonnegative")
 
+    import numpy as np
     import torch
 
     from ptcg.decks import top_ladder_decks
@@ -212,22 +222,29 @@ def main():
     except FileExistsError:
         parser.error(f"{log_path} already exists. Choose a fresh --run-dir.")
     expected_games = len(league.matchups) * args.games_per_matchup
+    rngs = [np.random.default_rng() for _ in devices]
 
     def infer(device_idx, policy, samples):
-        return infer_actions(replicas[device_idx][policy], devices[device_idx], samples)
+        return infer_actions(replicas[device_idx][policy], devices[device_idx], samples, rngs[device_idx])
 
     run_config = dict(args=vars(args), devices=devices, runners=league.runner_count,
                       runners_per_device=[league.runner_groups.count(i) for i in range(len(devices))],
-                      policy_count=n, matchup_count=len(league.matchups), games_per_round=expected_games)
+                      policy_count=n, matchup_count=len(league.matchups), games_per_round=expected_games,
+                      cpu_affinity_count=available_cpus())
     print(json.dumps(dict(event="start", **run_config)), flush=True)
 
     with league, ThreadPoolExecutor(max_workers=len(devices)) as pool:
         for rnd in range(1, args.rounds + 1):
             start = time.perf_counter()
+            for nets in replicas:
+                for net in nets:
+                    net.eval()
 
-            def progress(games, decisions):
-                print(json.dumps(dict(event="rollout", round=rnd, games=games,
-                                      expected_games=expected_games, decisions=decisions,
+            def progress(rollouts):
+                inference = {device: r.live_inference_summary() for device, r in zip(devices, rollouts)}
+                print(json.dumps(dict(event="rollout", round=rnd, games=sum(r.games for r in rollouts),
+                                      expected_games=expected_games,
+                                      decisions=sum(r.requests for r in rollouts), inference=inference,
                                       secs=round(time.perf_counter() - start, 1))), flush=True)
 
             rollouts = league.collect(pool, infer, progress)
@@ -236,7 +253,7 @@ def main():
             decisions = sum(r.decisions for r in rollouts)
             if games != expected_games or decisions != sum(r.requests for r in rollouts):
                 raise RuntimeError(f"incomplete rollout: {games}/{expected_games} games, {decisions} decisions")
-            progress(games, decisions)
+            progress(rollouts)
 
             per_policy = {i: [] for i in range(n)}
             matchup_records = []
@@ -264,7 +281,8 @@ def main():
                 stats = {}
                 device = devices[device_idx]
                 for i in range(device_idx, n, len(devices)):
-                    stats[i] = ppo_update(replicas[device_idx][i], optimizers[i], per_policy[i],
+                    net = replicas[device_idx][i].train()
+                    stats[i] = ppo_update(net, optimizers[i], per_policy[i],
                                           device, args.epochs, args.minibatch)
                 return stats
 

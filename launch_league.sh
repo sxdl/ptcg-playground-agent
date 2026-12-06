@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -e
 cd /mnt/zengzicheng/project/ptcg-playground-agent
 git pull --ff-only 2>/dev/null || true
