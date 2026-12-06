@@ -1,0 +1,272 @@
+"""Persistent game runners and per-device Stage 2 rollout collection."""
+from __future__ import annotations
+
+import itertools
+import multiprocessing as mp
+import os
+import threading
+import time
+import traceback
+from collections import Counter
+from concurrent.futures import FIRST_EXCEPTION, wait
+from dataclasses import dataclass, field
+from multiprocessing.connection import wait as wait_pipes
+
+
+def available_cpus():
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def run_runner(conn, decks, max_decisions):
+    # The engine holds one battle pointer per process. No Torch import here.
+    try:
+        from ptcg.encode import encode_decision
+        from ptcg.envs.cg_env import CGGame, NO_RESULT
+
+        while (job := conn.recv()) is not None:
+            matchups, games_per_matchup = job
+            for matchup in matchups:
+                for game_idx in range(games_per_matchup):
+                    seats = matchup if game_idx % 2 == 0 else matchup[::-1]
+                    with CGGame(*(decks[i] for i in seats), max_decisions=max_decisions) as game:
+                        obs = game.reset()
+                        decisions = 0
+                        winner = (obs.get("current") or {}).get("result", NO_RESULT)
+                        while obs.get("select") is not None:
+                            if winner != NO_RESULT:
+                                break
+                            seat = obs["current"]["yourIndex"]
+                            feats = encode_decision(obs)
+                            feats["action"] = []
+                            conn.send(("decision", (seat, seats[seat], feats)))
+                            action = conn.recv()
+                            try:
+                                result = game.step(action)
+                            except (ValueError, IndexError) as exc:
+                                raise RuntimeError(
+                                    f"matchup {matchup} game {game_idx + 1} seat {seat}: "
+                                    f"engine rejected {action!r} "
+                                    f"(min={feats['min_count']}, max={feats['max_count']}, "
+                                    f"options={feats['n_opt']})"
+                                ) from exc
+                            obs, decisions, winner = result.obs, result.decisions, result.winner
+                            if result.done:
+                                break
+                    conn.send(("game", (matchup, seats, winner, decisions)))
+            conn.send(("done", None))
+    except EOFError:
+        pass
+    except Exception:
+        try:
+            conn.send(("error", traceback.format_exc()))
+        except OSError:
+            pass
+    finally:
+        conn.close()
+
+
+@dataclass
+class Outcomes:
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    stalls: int = 0
+    unresolved: int = 0
+
+    def merge(self, other):
+        self.wins += other.wins
+        self.losses += other.losses
+        self.draws += other.draws
+        self.stalls += other.stalls
+        self.unresolved += other.unresolved
+
+    def record(self, winner, seat):
+        from ptcg.envs.cg_env import STALL
+
+        if winner == seat:
+            self.wins += 1
+        elif winner == 1 - seat:
+            self.losses += 1
+        elif winner == 2:
+            self.draws += 1
+        elif winner == STALL:
+            self.stalls += 1
+        else:
+            self.unresolved += 1
+
+    def summary(self):
+        games = self.wins + self.losses + self.draws + self.stalls + self.unresolved
+        return dict(vars(self), games=games, reward_sum=self.wins - self.losses,
+                    reward_mean=(self.wins - self.losses) / max(games, 1),
+                    win_rate=self.wins / max(games, 1))
+
+
+@dataclass
+class Rollout:
+    samples: dict = field(default_factory=dict)
+    policies: dict = field(default_factory=dict)
+    matchups: dict = field(default_factory=dict)
+    batch_sizes: Counter = field(default_factory=Counter)
+    games: int = 0
+    decisions: int = 0
+    requests: int = 0
+    stalls: int = 0
+    draws: int = 0
+    unresolved: int = 0
+    inference_secs: float = 0.0
+
+    def finish_game(self, trajectory, matchup, seats, winner, decisions):
+        from ptcg.envs.cg_env import STALL
+        from ptcg.ppo import GAMMA
+
+        self.games += 1
+        self.decisions += decisions
+        self.draws += winner == 2
+        self.stalls += winner == STALL
+        self.unresolved += winner not in (0, 1, 2, STALL)
+        seat_a = seats.index(matchup[0])
+        self.matchups.setdefault(matchup, Outcomes()).record(winner, seat_a)
+        for seat, policy in enumerate(seats):
+            self.policies.setdefault(policy, Outcomes()).record(winner, seat)
+
+        # Lambda=1 Monte Carlo advantage, discounted per engine decision.
+        # Stalls and unresolved results count as zero-reward terminals.
+        reward = 1.0 if winner in (0, 1) else 0.0
+        for seat, policy, sample in reversed(trajectory):
+            ret = reward if seat == winner else -reward
+            sample["ret"] = ret
+            sample["adv"] = ret - sample["value"]
+            reward *= GAMMA
+        for _, policy, sample in trajectory:
+            self.samples.setdefault(policy, []).append(sample)
+
+    def inference_summary(self):
+        batches = sum(self.batch_sizes.values())
+        return dict(games=self.games, requests=self.requests, batches=batches,
+                    mean_batch_size=self.requests / max(batches, 1),
+                    max_batch_size=max(self.batch_sizes, default=0),
+                    batch_sizes=dict(sorted(self.batch_sizes.items())),
+                    inference_secs=round(self.inference_secs, 3))
+
+
+class League:
+    def __init__(self, decks, devices, runners, games_per_matchup, max_decisions, batch_wait_ms):
+        self.decks = decks
+        self.matchups = list(itertools.combinations(range(len(decks)), 2))
+        self.runner_count = min(runners, len(self.matchups))
+        self.devices = devices[:self.runner_count]
+        self.runner_groups = [
+            i * len(self.devices) // self.runner_count for i in range(self.runner_count)
+        ]
+        self.games_per_matchup = games_per_matchup
+        self.max_decisions = max_decisions
+        self.batch_wait = batch_wait_ms / 1000
+        self.runners = []
+
+    def __enter__(self):
+        ctx = mp.get_context("spawn")
+        try:
+            for _ in range(self.runner_count):
+                parent, child = ctx.Pipe()
+                try:
+                    proc = ctx.Process(target=run_runner, args=(child, self.decks, self.max_decisions))
+                    proc.start()
+                except BaseException:
+                    parent.close()
+                    raise
+                finally:
+                    child.close()
+                self.runners.append((parent, proc))
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        for conn, _ in self.runners:
+            conn.close()
+        for _, proc in self.runners:
+            proc.join(timeout=1)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+            proc.close()
+        self.runners.clear()
+
+    def assign(self):
+        assignments = [{} for _ in self.devices]
+        for i, ((conn, _), group) in enumerate(zip(self.runners, self.runner_groups)):
+            # The first wave contains the first R pairings. Contiguous GPU
+            # groups frequently share an opponent within this wave.
+            assignments[group][conn] = self.matchups[i::self.runner_count]
+        return assignments
+
+    def collect(self, executor, infer, progress):
+        stop = threading.Event()
+        rollouts = [Rollout() for _ in self.devices]
+        futures = [
+            executor.submit(self._collect_device, tasks, infer, i, rollout, stop)
+            for i, (tasks, rollout) in enumerate(zip(self.assign(), rollouts))
+        ]
+        pending = set(futures)
+        try:
+            while pending:
+                finished, pending = wait(pending, timeout=10, return_when=FIRST_EXCEPTION)
+                for future in finished:
+                    future.result()
+                if pending:
+                    progress(sum(r.games for r in rollouts), sum(r.requests for r in rollouts))
+        except BaseException:
+            stop.set()
+            wait(futures)
+            raise
+        return rollouts
+
+    def _collect_device(self, tasks, infer, device_idx, rollout, stop):
+        active = set(tasks)
+        trajectories = {conn: [] for conn in active}
+        for conn, matchups in tasks.items():
+            conn.send((matchups, self.games_per_matchup))
+
+        while active and not stop.is_set():
+            ready = wait_pipes(active, timeout=0.2)
+            if not ready:
+                continue
+            pending = active.difference(ready)
+            # Bound coalescing latency without waiting for a slow runner.
+            deadline = time.perf_counter() + self.batch_wait
+            while pending and self.batch_wait:
+                remaining = deadline - time.perf_counter()
+                more = wait_pipes(pending, timeout=max(remaining, 0))
+                ready.extend(more)
+                pending.difference_update(more)
+                if not more or remaining <= 0:
+                    break
+            requests = {}
+            for conn in ready:
+                try:
+                    kind, payload = conn.recv()
+                except EOFError as exc:
+                    raise RuntimeError(f"runner exited during rollout on {self.devices[device_idx]}") from exc
+                if kind == "decision":
+                    seat, policy, feats = payload
+                    requests.setdefault(policy, []).append((conn, seat, feats))
+                elif kind == "game":
+                    rollout.finish_game(trajectories[conn], *payload)
+                    trajectories[conn].clear()
+                elif kind == "done":
+                    active.remove(conn)
+                else:
+                    raise RuntimeError(f"runner failed on {self.devices[device_idx]}:\n{payload}")
+            for policy, group in requests.items():
+                start = time.perf_counter()
+                actions, values, logps = infer(device_idx, policy, [feats for _, _, feats in group])
+                rollout.inference_secs += time.perf_counter() - start
+                rollout.batch_sizes[len(group)] += 1
+                rollout.requests += len(group)
+                for (conn, seat, feats), action, value, logp in zip(group, actions, values, logps):
+                    conn.send(action)
+                    feats.update(action=action, value=value, old_logp=logp)
+                    trajectories[conn].append((seat, policy, feats))
