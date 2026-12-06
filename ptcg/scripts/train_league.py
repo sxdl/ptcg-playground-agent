@@ -7,7 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ptcg.league import League, Outcomes, available_cpus
+from ptcg.league import League, Outcomes, RunnerTuner, available_cpus, runner_budget
 
 # Spawned engine runners import the entry point. Load Torch only in the parent.
 
@@ -200,16 +200,29 @@ def main():
     parser.add_argument("--minibatch", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--run-dir", default="runs/league")
-    parser.add_argument("--runners", type=int, default=min(88, max(1, available_cpus() - 4)))
+    parser.add_argument("--runners", default="auto", help="auto or a fixed total runner count")
+    parser.add_argument("--max-runners", type=int, help="pool cap for automatic runner tuning")
     parser.add_argument("--devices", default="auto", help="auto, cpu, or comma-separated CUDA indices")
     parser.add_argument("--max-decisions", type=int, default=1000)
     parser.add_argument("--batch-wait-ms", type=float, default=0.5)
     args = parser.parse_args()
-    positive = ("games_per_matchup", "rounds", "epochs", "minibatch", "runners", "max_decisions")
+    positive = ("games_per_matchup", "rounds", "epochs", "minibatch", "max_decisions")
     if args.n_policies < 2 or any(getattr(args, key) < 1 for key in positive):
         parser.error("need at least two policies and positive game, training and runner counts")
     if not 0 <= args.batch_wait_ms < float("inf"):
         parser.error("--batch-wait-ms must be finite and nonnegative")
+    automatic = args.runners == "auto"
+    if automatic:
+        capacity = runner_budget() if args.max_runners is None else args.max_runners
+    else:
+        if args.max_runners is not None:
+            parser.error("--max-runners requires --runners auto")
+        try:
+            capacity = int(args.runners)
+        except ValueError:
+            parser.error("--runners expects auto or a positive integer")
+    if capacity < 1:
+        parser.error("runner count must be positive")
 
     import numpy as np
     import torch
@@ -236,9 +249,17 @@ def main():
     n = len(decks)
     if n != args.n_policies:
         parser.error(f"requested {args.n_policies} policies but the deck pool provides {n}")
-    league = League([d["cards"] for d in decks], devices, args.runners, args.games_per_matchup,
+    matchup_count = n * (n - 1) // 2
+    capacity = min(capacity, matchup_count * args.games_per_matchup)
+    device_count = min(len(devices), capacity, matchup_count)
+    if automatic:
+        capacity = capacity // device_count * device_count
+    league = League([d["cards"] for d in decks], devices, capacity, args.games_per_matchup,
                     args.max_decisions, args.batch_wait_ms)
     devices = league.devices
+    tuner = RunnerTuner(league.runner_count, len(devices)) if automatic else None
+    if tuner:
+        league.set_active_runners(tuner.target)
     state = torch.load(args.init_ckpt, map_location="cpu")["model"]
     replicas = [[PolicyValueNet().to(device) for _ in decks] for device in devices]
     for nets in replicas:
@@ -266,13 +287,14 @@ def main():
     def infer(device_idx, requests):
         return infer_actions(replicas[device_idx], devices[device_idx], requests, rngs[device_idx])
 
-    run_config = dict(args=vars(args), devices=devices, runners=league.runner_count,
-                      runners_per_device=[league.runner_groups.count(i) for i in range(len(devices))],
+    run_config = dict(args=vars(args), devices=devices, runners=sum(league.targets),
+                      runner_pool=league.runner_count, runners_per_device=list(league.targets),
+                      runner_candidates=list(tuner.candidates) if tuner else [],
                       policy_count=n, matchup_count=len(league.matchups), games_per_round=expected_games,
                       cpu_affinity_count=available_cpus())
     groups = ", ".join(f"{device}={count}" for device, count in
                        zip(devices, run_config["runners_per_device"]))
-    log_text(text_path, f"Stage 2 | {n} policies | {league.runner_count} runners ({groups}) | "
+    log_text(text_path, f"Stage 2 | {n} policies | {sum(league.targets)}/{league.runner_count} runners ({groups}) | "
                         f"{len(league.matchups)} matchups | {expected_games:,} games/round | {args.rounds} rounds",
              details=(f"  Checkpoint: {args.init_ckpt}",
                       f"  CPU affinity: {run_config['cpu_affinity_count']} logical CPUs; "
@@ -281,6 +303,13 @@ def main():
     with league, ThreadPoolExecutor(max_workers=len(devices)) as pool:
         for rnd in range(1, args.rounds + 1):
             start = time.perf_counter()
+            if tuner:
+                tuner.begin(rnd)
+                league.set_active_runners(tuner.target)
+                if tuner.tuning:
+                    log_text(text_path, f"R{rnd:03d}/{args.rounds} runner tuning | "
+                             f"testing {tuner.target} runners first | "
+                             f"candidates: {', '.join(map(str, tuner.remaining))}")
             for nets in replicas:
                 for net in nets:
                     net.eval()
@@ -291,14 +320,24 @@ def main():
                 decisions = sum(r.requests for r in rollouts)
                 batches = sum(r.batches for r in rollouts)
                 waves = sum(r.inference_waves for r in rollouts)
+                active = sum(r.active_runners for r in rollouts)
                 log_text(text_path, f"R{rnd:03d}/{args.rounds} rollout | {games:,}/{expected_games:,} games "
                          f"({games / expected_games:.1%}) | {games / elapsed:.1f} games/s | "
                          f"{decisions / elapsed:,.0f} decisions/s | "
                          f"{decisions / max(batches, 1):.2f} decisions/policy batch | "
-                         f"{decisions / max(waves, 1):.2f} decisions/wave | {elapsed:.1f}s")
+                         f"{decisions / max(waves, 1):.2f} decisions/wave | "
+                         f"runners {active}/{sum(league.targets)} | {elapsed:.1f}s")
 
-            rollouts = league.collect(pool, infer, progress)
+            def tuning_update(message):
+                log_text(text_path, f"R{rnd:03d}/{args.rounds} runner tuning | {message}")
+
+            rollouts = league.collect(pool, infer, progress, tuner, tuning_update)
             rollout_done = time.perf_counter()
+            if tuner:
+                if tuner.tuning:
+                    tuner.finish()
+                    tuning_update(f"selected {tuner.selected} runners at round end")
+                league.set_active_runners(tuner.selected)
             games = sum(r.games for r in rollouts)
             decisions = sum(r.decisions for r in rollouts)
             if games != expected_games or decisions != sum(r.requests for r in rollouts):
@@ -363,6 +402,9 @@ def main():
                            games_per_sec=games / elapsed, samples_per_sec=decisions / elapsed,
                            draws=sum(r.draws for r in rollouts), stalls=sum(r.stalls for r in rollouts),
                            unresolved=sum(r.unresolved for r in rollouts),
+                           selected_runners=sum(league.targets),
+                           runner_trials={r: round(rate, 1) for r, rate in tuner.measurements.items()}
+                           if tuner else {},
                            inference={device: r.inference_summary() for device, r in zip(devices, rollouts)})
             if rnd % 5 == 0 or rnd == args.rounds:
                 for i, home in enumerate(homes):
@@ -385,6 +427,7 @@ def main():
             log_text(text_path, f"R{rnd:03d}/{args.rounds} complete | {games:,} games, {decisions:,} decisions | "
                      f"rollout {elapsed:.1f}s, PPO {summary['ppo_secs']:.1f}s, total {round_secs:.1f}s | "
                      f"{summary['round_samples_per_sec']:,.0f} decisions/s end-to-end | "
+                     f"runners {summary['selected_runners']} | "
                      f"draws {summary['draws']}, stalls {summary['stalls']}, unresolved {summary['unresolved']}",
                      details=round_details(summary, policy_records))
 
