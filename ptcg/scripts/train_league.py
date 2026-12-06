@@ -80,26 +80,37 @@ def action_logp(scores, picks, batch):
     return joint, (entropy * active).sum(dim=1) / active.sum(dim=1).clamp(min=1)
 
 
-def infer_actions(net, device, samples, rng):
+def infer_actions(nets, device, requests, rng):
     import torch
 
-    # Match the model's option cap and preserve empty actions allowed by the engine.
-    for sample in samples:
-        sample["max_count"] = min(int(sample["max_count"]), int(sample["n_opt"]))
-        if sample["min_count"] > sample["max_count"]:
-            raise ValueError(f"cannot encode {sample['min_count']} required selections "
-                             f"among {sample['n_opt']} encoded options")
     start = time.perf_counter()
+    outputs = []
+    model_inputs = ("global", "token_feat", "token_cid", "token_mask", "opt_feat", "opt_cid")
     with torch.inference_mode():
-        batch = net.collate(samples)
-        model_inputs = ("global", "token_feat", "token_cid", "token_mask", "opt_feat", "opt_cid")
-        batch = {key: batch[key].to(device, non_blocking=True) for key in model_inputs}
-        logits, values, _ = net(batch)
-        output = torch.cat((logits.float(), values.float()[:, None]), dim=1).cpu().numpy()
+        for policy, samples in requests.items():
+            # Match the model option cap and preserve legal empty actions.
+            for sample in samples:
+                sample["max_count"] = min(int(sample["max_count"]), int(sample["n_opt"]))
+                if sample["min_count"] > sample["max_count"]:
+                    raise ValueError(f"cannot encode {sample['min_count']} required selections "
+                                     f"among {sample['n_opt']} encoded options")
+            net = nets[policy]
+            batch = net.collate(samples)
+            batch = {key: batch[key].to(device, non_blocking=True) for key in model_inputs}
+            logits, values, _ = net(batch)
+            outputs.append(torch.cat((logits.float(), values.float()[:, None]), dim=1))
+        # Enqueue all available policy batches before synchronizing this device.
+        merged = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+        output = merged.cpu().numpy()
     forward_done = time.perf_counter()
-    actions, logps = sample_actions(output[:, :-1], samples, rng)
-    values = output[:, -1].tolist()
-    return actions, values, logps, forward_done - start
+    results = {}
+    offset = 0
+    for policy, samples in requests.items():
+        rows = output[offset:offset + len(samples)]
+        actions, logps = sample_actions(rows[:, :-1], samples, rng)
+        results[policy] = actions, rows[:, -1].tolist(), logps
+        offset += len(samples)
+    return results, forward_done - start
 
 
 def ppo_update(net, optimizer, samples, device, epochs, minibatch):
@@ -224,8 +235,8 @@ def main():
     expected_games = len(league.matchups) * args.games_per_matchup
     rngs = [np.random.default_rng() for _ in devices]
 
-    def infer(device_idx, policy, samples):
-        return infer_actions(replicas[device_idx][policy], devices[device_idx], samples, rngs[device_idx])
+    def infer(device_idx, requests):
+        return infer_actions(replicas[device_idx], devices[device_idx], requests, rngs[device_idx])
 
     run_config = dict(args=vars(args), devices=devices, runners=league.runner_count,
                       runners_per_device=[league.runner_groups.count(i) for i in range(len(devices))],

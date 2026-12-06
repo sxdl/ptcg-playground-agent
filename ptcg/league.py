@@ -7,7 +7,7 @@ import os
 import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_EXCEPTION, wait
 from dataclasses import dataclass, field
 from multiprocessing.connection import wait as wait_pipes
@@ -26,36 +26,33 @@ def run_runner(conn, decks, max_decisions):
         from ptcg.envs.cg_env import CGGame, NO_RESULT
 
         while (job := conn.recv()) is not None:
-            matchups, games_per_matchup = job
-            for matchup in matchups:
-                for game_idx in range(games_per_matchup):
-                    seats = matchup if game_idx % 2 == 0 else matchup[::-1]
-                    with CGGame(*(decks[i] for i in seats), max_decisions=max_decisions) as game:
-                        obs = game.reset()
-                        decisions = 0
-                        winner = (obs.get("current") or {}).get("result", NO_RESULT)
-                        while obs.get("select") is not None:
-                            if winner != NO_RESULT:
-                                break
-                            seat = obs["current"]["yourIndex"]
-                            feats = encode_decision(obs)
-                            feats["action"] = []
-                            conn.send(("decision", (seat, seats[seat], feats)))
-                            action = conn.recv()
-                            try:
-                                result = game.step(action)
-                            except (ValueError, IndexError) as exc:
-                                raise RuntimeError(
-                                    f"matchup {matchup} game {game_idx + 1} seat {seat}: "
-                                    f"engine rejected {action!r} "
-                                    f"(min={feats['min_count']}, max={feats['max_count']}, "
-                                    f"options={feats['n_opt']})"
-                                ) from exc
-                            obs, decisions, winner = result.obs, result.decisions, result.winner
-                            if result.done:
-                                break
-                    conn.send(("game", (matchup, seats, winner, decisions)))
-            conn.send(("done", None))
+            matchup, game_idx = job
+            seats = matchup if game_idx % 2 == 0 else matchup[::-1]
+            with CGGame(*(decks[i] for i in seats), max_decisions=max_decisions) as game:
+                obs = game.reset()
+                decisions = 0
+                winner = (obs.get("current") or {}).get("result", NO_RESULT)
+                while obs.get("select") is not None:
+                    if winner != NO_RESULT:
+                        break
+                    seat = obs["current"]["yourIndex"]
+                    feats = encode_decision(obs)
+                    feats["action"] = []
+                    conn.send(("decision", (seat, seats[seat], feats)))
+                    action = conn.recv()
+                    try:
+                        result = game.step(action)
+                    except (ValueError, IndexError) as exc:
+                        raise RuntimeError(
+                            f"matchup {matchup} game {game_idx + 1} seat {seat}: "
+                            f"engine rejected {action!r} "
+                            f"(min={feats['min_count']}, max={feats['max_count']}, "
+                            f"options={feats['n_opt']})"
+                        ) from exc
+                    obs, decisions, winner = result.obs, result.decisions, result.winner
+                    if result.done:
+                        break
+            conn.send(("game", (matchup, seats, winner, decisions)))
     except EOFError:
         pass
     except Exception:
@@ -113,6 +110,7 @@ class Rollout:
     decisions: int = 0
     requests: int = 0
     batches: int = 0
+    inference_waves: int = 0
     stalls: int = 0
     draws: int = 0
     unresolved: int = 0
@@ -149,6 +147,7 @@ class Rollout:
     def live_inference_summary(self):
         requests, batches = self.requests, self.batches
         return dict(games=self.games, requests=requests, batches=batches,
+                    inference_waves=self.inference_waves,
                     mean_batch_size=round(requests / max(batches, 1), 3),
                     inference_secs=round(self.inference_secs, 3),
                     forward_and_transfer_secs=round(self.forward_secs, 3),
@@ -165,8 +164,8 @@ class League:
     def __init__(self, decks, devices, runners, games_per_matchup, max_decisions, batch_wait_ms):
         self.decks = decks
         self.matchups = list(itertools.combinations(range(len(decks)), 2))
-        self.runner_count = min(runners, len(self.matchups))
-        self.devices = devices[:self.runner_count]
+        self.runner_count = min(runners, len(self.matchups) * games_per_matchup)
+        self.devices = devices[:min(self.runner_count, len(self.matchups))]
         self.runner_groups = [
             i * len(self.devices) // self.runner_count for i in range(self.runner_count)
         ]
@@ -206,19 +205,25 @@ class League:
         self.runners.clear()
 
     def assign(self):
-        assignments = [{} for _ in self.devices]
-        for i, ((conn, _), group) in enumerate(zip(self.runners, self.runner_groups)):
-            # The first wave contains the first R pairings. Contiguous GPU
-            # groups frequently share an opponent within this wave.
-            assignments[group][conn] = self.matchups[i::self.runner_count]
-        return assignments
+        connections = [[] for _ in self.devices]
+        for (conn, _), group in zip(self.runners, self.runner_groups):
+            connections[group].append(conn)
+        for i, conns in enumerate(connections):
+            # Schedule each matchup's games together so concurrently active
+            # runners often use the same two policies on this device.
+            jobs = deque(
+                (matchup, game_idx)
+                for matchup in self.matchups[i::len(self.devices)]
+                for game_idx in range(self.games_per_matchup)
+            )
+            yield conns, jobs
 
     def collect(self, executor, infer, progress):
         stop = threading.Event()
         rollouts = [Rollout() for _ in self.devices]
         futures = [
-            executor.submit(self._collect_device, tasks, infer, i, rollout, stop)
-            for i, (tasks, rollout) in enumerate(zip(self.assign(), rollouts))
+            executor.submit(self._collect_device, conns, jobs, infer, i, rollout, stop)
+            for i, ((conns, jobs), rollout) in enumerate(zip(self.assign(), rollouts))
         ]
         pending = set(futures)
         try:
@@ -234,11 +239,11 @@ class League:
             raise
         return rollouts
 
-    def _collect_device(self, tasks, infer, device_idx, rollout, stop):
-        active = set(tasks)
+    def _collect_device(self, conns, jobs, infer, device_idx, rollout, stop):
+        active = set(conns[:len(jobs)])
         trajectories = {conn: [] for conn in active}
-        for conn, matchups in tasks.items():
-            conn.send((matchups, self.games_per_matchup))
+        for conn in conns[:len(jobs)]:
+            conn.send(jobs.popleft())
 
         while active and not stop.is_set():
             wait_start = time.perf_counter()
@@ -271,17 +276,24 @@ class League:
                 elif kind == "game":
                     rollout.finish_game(trajectories[conn], *payload)
                     trajectories[conn].clear()
-                elif kind == "done":
-                    active.remove(conn)
+                    if jobs:
+                        conn.send(jobs.popleft())
+                    else:
+                        active.remove(conn)
                 else:
                     raise RuntimeError(f"runner failed on {self.devices[device_idx]}:\n{payload}")
+            if not requests:
+                continue
+            start = time.perf_counter()
+            results, forward_secs = infer(
+                device_idx, {policy: [feats for _, _, feats in group]
+                             for policy, group in requests.items()}
+            )
+            rollout.inference_secs += time.perf_counter() - start
+            rollout.forward_secs += forward_secs
+            rollout.inference_waves += 1
             for policy, group in requests.items():
-                start = time.perf_counter()
-                actions, values, logps, forward_secs = infer(
-                    device_idx, policy, [feats for _, _, feats in group]
-                )
-                rollout.inference_secs += time.perf_counter() - start
-                rollout.forward_secs += forward_secs
+                actions, values, logps = results[policy]
                 rollout.batch_sizes[len(group)] += 1
                 rollout.batches += 1
                 rollout.requests += len(group)
