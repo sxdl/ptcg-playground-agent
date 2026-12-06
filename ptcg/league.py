@@ -407,13 +407,15 @@ class League:
             on_tuning(f"could not grow the runner pool ({exc}); continuing with {tuner.selected} runners")
         self.set_active_runners(tuner.target)
 
-    def collect(self, executor, infer, progress, tuner=None, on_tuning=None):
+    def collect(self, executor, infer, progress, tuner=None, on_tuning=None, *,
+                matchups=None, games_per_matchup=None):
         stop = threading.Event()
-        matchups = deque(self.matchups)
+        matchups = deque(self.matchups if matchups is None else matchups)
+        games_per_matchup = self.games_per_matchup if games_per_matchup is None else games_per_matchup
         rollouts = [Rollout() for _ in self.devices]
         connections = self.assign()
         futures = [
-            executor.submit(self._collect_device, conns, matchups, infer, i, rollout, stop)
+            executor.submit(self._collect_device, conns, matchups, games_per_matchup, infer, i, rollout, stop)
             for i, (conns, rollout) in enumerate(zip(connections, rollouts))
         ]
         pending = set(futures)
@@ -427,7 +429,7 @@ class League:
                 now = time.perf_counter()
                 if pending and tuner and tuner.tuning:
                     active = tuple(r.active_runners for r in rollouts)
-                    queued = len(matchups) * self.games_per_matchup + sum(r.queued_games for r in rollouts)
+                    queued = len(matchups) * games_per_matchup + sum(r.queued_games for r in rollouts)
                     near_end = queued < sum(self.targets)
                     event = tuner.observe(now, sum(r.requests for r in rollouts),
                                           active == self.targets, near_end)
@@ -443,7 +445,7 @@ class League:
             raise
         return rollouts
 
-    def _collect_device(self, idle, matchups, infer, device_idx, rollout, stop):
+    def _collect_device(self, idle, matchups, games_per_matchup, infer, device_idx, rollout, stop):
         active = set()
         jobs = deque()
         trajectories = {}
@@ -458,7 +460,7 @@ class League:
                         break
                     # Claim entire matchups atomically. Faster devices pull more
                     # work while their runners still share the same policies.
-                    jobs.extend((matchup, idx) for idx in range(self.games_per_matchup))
+                    jobs.extend((matchup, idx) for idx in range(games_per_matchup))
                 conn = idle.popleft()
                 conn.send(jobs.popleft())
                 active.add(conn)

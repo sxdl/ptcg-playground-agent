@@ -74,6 +74,18 @@ python -m ptcg.scripts.plot_league runs/league_stage2_parallel --policy 0 --poli
 python -m ptcg.scripts.plot_league runs/league_stage2_parallel --format csv
 ```
 
+Stage 3 单卡预算试验使用 Stage 1 初始化候选，并加载 Stage 2 的冻结对手。训练和评估用不同的 policy ID。训练预算按学习侧的决策数累计，零样本检查点会自动评估。
+
+```bash
+python -m ptcg.scripts.stage3_pilot \
+  --init-ckpt runs/stage1/ckpt_latest.pt \
+  --opponent-dir runs/league_stage2_parallel --opponent-round 90 \
+  --policy 2 --budgets 4096,16384,65536 \
+  --run-dir runs/stage3_pilot_02_r90
+```
+
+`curve.csv` 是训练预算与评估胜率的对应表，`matchups.csv` 记录分对手成绩，`updates.csv` 记录 PPO 指标与耗时。默认评估胜率按对局等权。用 `--deck-file` 可以把候选替换成自定义的 60 张卡牌 ID。
+
 Arena 评估：
 ```bash
 uv run --no-sync python -m ptcg.scripts.arena --ckpt runs/stage1/ckpt_best.pt --games 200 --vs random
