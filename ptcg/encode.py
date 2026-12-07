@@ -1,4 +1,4 @@
-﻿"""Observation -> fixed-size numpy tensors. Runs inside worker processes (numpy only)."""
+﻿"""Observation -> numpy tensors. Runs inside worker processes (numpy only)."""
 from __future__ import annotations
 
 import numpy as np
@@ -12,8 +12,7 @@ T_MY_HAND = 20       # 20..31 (12)
 T_OPP_SUM = 32       # 32..43 (12 distinct opponent-known ids)
 T_OPTIONS = 44       # options appended after 44
 T_STATIC = 44        # number of non-option token slots
-T_MAX = 76           # + up to 32 options
-O_MAX = 32
+O_PAD = 32           # default option slots; larger selections expand as needed
 F_TOK = 16           # per-token float features
 F_OPT = 12           # per-option float features
 F_GLB = 48
@@ -59,7 +58,7 @@ def _board_tokens(out_feat, out_cid, players: list[dict], base: int):
 
 
 def encode_decision(obs: dict) -> dict[str, np.ndarray]:
-    """obs: raw engine observation dict -> fixed-size arrays."""
+    """Encode all selectable options in engine index order."""
     cur = obs.get("current") or {}
     sel = obs.get("select") or {}
     players = cur.get("players") or [{}, {}]
@@ -95,6 +94,9 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
     st = (cur.get("stadium") or [None])[0]
     g[24] = 1.0 if st is not None and st.get("playerIndex") == my_idx else 0.0
     opts = sel.get("option") or []
+    n_opt = len(opts)
+    option_slots = max(n_opt, O_PAD)
+    token_slots = T_OPTIONS + option_slots
     g[25] = len(opts) / 64.0
     g[26] = sel.get("minCount", 0) / 10.0
     g[27] = sel.get("maxCount", 0) / 10.0
@@ -108,8 +110,8 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
         g[38 + k] = 1.0 if opp.get(c) else 0.0
     g[43] = len([c for c in (opp.get("discard") or []) if c is not None]) / 30.0
 
-    feat = np.zeros((T_MAX, F_TOK), dtype=np.float32)
-    cid = np.zeros(T_MAX, dtype=np.int64)   # 0 = pad
+    feat = np.zeros((token_slots, F_TOK), dtype=np.float32)
+    cid = np.zeros(token_slots, dtype=np.int64)   # 0 = pad
     feat[T_GLOBAL, 11] = 1.0                # role global
     _board_tokens(feat, cid, [me, opp], T_MY_BOARD)
     if st is not None:
@@ -137,11 +139,10 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
         cid[pos] = i
 
     # ---- option tokens ----
-    n_opt = min(len(opts), O_MAX)
-    ofeat = np.zeros((O_MAX, F_OPT), dtype=np.float32)
-    ocid = np.zeros(O_MAX, dtype=np.int64)
+    ofeat = np.zeros((option_slots, F_OPT), dtype=np.float32)
+    ocid = np.zeros(option_slots, dtype=np.int64)
     t0 = T_OPTIONS
-    for j, o in enumerate(opts[:n_opt]):
+    for j, o in enumerate(opts):
         f = ofeat[j]
         f[0] = o.get("type", 0) / 64.0
         f[1] = (o.get("number") or 0) / 16.0
@@ -162,7 +163,7 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
         feat[pos, 15] = 1.0
         cid[pos] = o.get("cardId") or 0
 
-    token_mask = np.zeros(T_MAX, dtype=np.bool_)
+    token_mask = np.zeros(token_slots, dtype=np.bool_)
     token_mask[: T_STATIC] = True
     token_mask[t0 : t0 + n_opt] = True
 

@@ -90,7 +90,7 @@ def infer_actions(nets, device, requests, rng):
     collate_secs = 0.0
     with torch.inference_mode():
         for policy, samples in requests.items():
-            # Match the model option cap and preserve legal empty actions.
+            # Preserve legal empty actions and check the engine's selection bounds.
             for sample in samples:
                 sample["max_count"] = min(int(sample["max_count"]), int(sample["n_opt"]))
                 if sample["min_count"] > sample["max_count"]:
@@ -102,9 +102,15 @@ def infer_actions(nets, device, requests, rng):
             collate_secs += time.perf_counter() - collate_start
             batch = {key: value.to(device, non_blocking=True) for key, value in batch.items()}
             logits, values, _ = net(batch)
-            outputs.append(torch.cat((logits.float(), values.float()[:, None]), dim=1))
+            outputs.append((logits.float(), values.float()[:, None]))
         # Enqueue all available policy batches before synchronizing this device.
-        merged = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+        width = max(logits.shape[1] for logits, _ in outputs)
+        rows = []
+        for logits, values in outputs:
+            if logits.shape[1] < width:
+                logits = torch.nn.functional.pad(logits, (0, width - logits.shape[1]), value=-1e9)
+            rows.append(torch.cat((logits, values), dim=1))
+        merged = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
         output = merged.cpu().numpy()
     forward_done = time.perf_counter()
     results = {}

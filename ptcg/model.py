@@ -110,7 +110,18 @@ class PolicyValueNet(nn.Module):
     @staticmethod
     def collate_inputs(samples: list[dict]) -> dict[str, torch.Tensor]:
         keys = ("global", "token_feat", "token_cid", "token_mask", "opt_feat", "opt_cid")
-        return {key: torch.from_numpy(np.stack([sample[key] for sample in samples])) for key in keys}
+        return {key: torch.from_numpy(PolicyValueNet._stack([sample[key] for sample in samples]))
+                for key in keys}
+
+    @staticmethod
+    def _stack(arrays: list[np.ndarray]) -> np.ndarray:
+        length = max(array.shape[0] for array in arrays)
+        if all(array.shape[0] == length for array in arrays):
+            return np.stack(arrays)
+        batch = np.zeros((len(arrays), length, *arrays[0].shape[1:]), dtype=arrays[0].dtype)
+        for i, array in enumerate(arrays):
+            batch[i, :array.shape[0]] = array
+        return batch
 
     @staticmethod
     def collate(samples: list[dict]) -> dict[str, torch.Tensor]:
@@ -122,7 +133,7 @@ class PolicyValueNet(nn.Module):
         for i, s in enumerate(samples):
             for j, a in enumerate(s["action"][:K]):
                 aidx[i, j] = a
-        opt_valid = torch.zeros(B, E.O_MAX, dtype=torch.bool)
+        opt_valid = torch.zeros(B, inputs["opt_feat"].shape[1], dtype=torch.bool)
         for i, s in enumerate(samples):
             opt_valid[i, : int(s["n_opt"])] = True
         mc = torch.from_numpy(np.stack([s["max_count"] for s in samples]))
