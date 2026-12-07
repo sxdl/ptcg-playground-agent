@@ -86,6 +86,29 @@ python -m ptcg.scripts.stage3_pilot \
 
 `curve.csv` 是训练预算与评估胜率的对应表，`matchups.csv` 记录分对手成绩，`updates.csv` 记录 PPO 指标与耗时。默认评估胜率按对局等权。用 `--deck-file` 可以把候选替换成自定义的 60 张卡牌 ID。
 
+Stage 3 持续搜索使用第 100 轮的 30 份权重和同目录下的 `stage1_iter2280.pt`。控制进程校准训练预算、生成并筛选不同家族的构筑，再通过冻结对手复赛更新 `leaderboard.csv` 和 `champion.json`。
+
+```bash
+python -m ptcg.scripts.stage3_search \
+  --input-dir runs/stage3_inputs --run-dir runs/stage3_search
+touch runs/stage3_search/STOP  # 发给运行中任务的停止信号
+```
+
+搜索状态和 PPO 进度保存到运行目录。清除停止文件后，再用相同参数启动会接着跑。
+
+Stage 4 对 Stage 3 入围构筑逐个做固定牌表单挑。每组从候选的 Stage 3 checkpoint 和对手的 Stage 2 checkpoint 开始，同一批对局为双方分别提供 PPO 样本。双方用相同的训练决策预算，按里程碑独立评估。换对手时重新加载双方初始权重。
+
+```bash
+STAGE3_DIR=/path/to/stage3_search RUN_DIR=/path/to/stage4 \
+  bash launch_stage4.sh --candidate 03822cc73f7886a42fbf
+```
+
+入口默认使用单机全部可见 CUDA 卡，每张卡跑一组独立的双边 PPO。谁先跑完就从队列领下一组。CPU runner 总量根据可用核数和容器配额分配，可用 `RUNNERS=88` 覆盖总数。可通过 `DEVICES=0,1,2,3` 选卡，也支持 `DEVICES=cpu`。配对失败会重试并记录在对应 `console.log`，其他卡可以继续跑。
+
+重复传入 `--candidate` 可以比较多套构筑。默认覆盖全部 30 个对手，每方训练 983,040 个决策，每次独立评估打 96 局。每组的 `curve.csv` 和 `updates.csv` 保存胜率、reward 和 PPO 指标。总目录的 `progress.csv` 带有已完成对手权重覆盖率，`ranking.csv` 按对手使用率加权胜率排序，收录完成全对手池的构筑。
+
+重启时使用同一运行目录和训练参数，可以切换 GPU 数量。迁移到另一台机器时，复制 Stage 4 运行目录以及 Stage 3 的 `inputs/`、候选在 `trials/<deck-id>/` 下的初始权重文件。需要新建 Stage 4 运行目录时，也复制 Stage 3 的 `leaderboard.csv` 和 `decks/`。创建 `RUN_DIR/STOP` 会让在跑的配对保存进度后退出，删除该文件再启动即可接着跑。追加 `--budgets` 里程碑可向后续训。
+
 Arena 评估：
 ```bash
 uv run --no-sync python -m ptcg.scripts.arena --ckpt runs/stage1/ckpt_best.pt --games 200 --vs random

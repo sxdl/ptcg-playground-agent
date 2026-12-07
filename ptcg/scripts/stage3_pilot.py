@@ -14,6 +14,8 @@ from ptcg.scripts.train_league import infer_actions, ppo_update
 
 
 def integer_list(value):
+    if not value:
+        return []
     try:
         return [int(item) for item in value.split(",")]
     except ValueError as exc:
@@ -21,11 +23,20 @@ def integer_list(value):
 
 
 def write_csv(path, rows):
-    with path.open("a", encoding="utf-8", newline="") as file:
+    if not rows:
+        return
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=rows[0].keys())
-        if file.tell() == 0:
-            writer.writeheader()
+        writer.writeheader()
         writer.writerows(rows)
+    temporary.replace(path)
+
+
+def atomic_checkpoint(torch, path, payload):
+    temporary = path.with_suffix(".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
 
 
 def main():
@@ -50,6 +61,8 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--resume", action="store_true",
+                        help="resume this candidate, optionally with higher cumulative budgets")
     args = parser.parse_args()
     for name in ("samples_per_update", "train_games", "eval_games", "runners",
                  "minibatch", "epochs", "max_decisions", "opponent_round"):
@@ -60,6 +73,8 @@ def main():
     budgets = sorted(set(args.budgets) | {0})
     if budgets[0] < 0:
         parser.error("--budgets must be nonnegative")
+    if not args.eval_opponents or (budgets[-1] and not args.train_opponents):
+        parser.error("specify evaluation opponents and, for positive budgets, training opponents")
     opponent_ids = args.train_opponents + args.eval_opponents
     if len(opponent_ids) != len(set(opponent_ids)):
         parser.error("train and evaluation panels must contain distinct policy IDs")
@@ -93,9 +108,6 @@ def main():
         deck = dict(archetype=args.deck_file.stem, cards=cards)
     else:
         deck = pool[policy]
-    if any(sorted(deck["cards"]) == sorted(pool[i]["cards"]) for i in args.eval_opponents):
-        parser.error("the evaluation panel must exclude the candidate's exact deck")
-
     learner = PolicyValueNet().to(device)
     initial = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
     learner.load_state_dict(initial["model"])
@@ -120,13 +132,41 @@ def main():
     eval_pairs = [(0, i) for i in range(num_train + 1, len(nets))]
     pool_games = max(len(train_pairs) * args.train_games, len(eval_pairs) * args.eval_games)
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    config = dict(args=vars(args), device=device, init_iter=init_iter,
+    config_args = {k: v for k, v in vars(args).items() if k not in ("resume", "budgets")}
+    config = dict(args=config_args, device=device, init_iter=init_iter,
                   budgets=budgets, candidate=deck, opponents=panel)
-    try:
-        with (args.run_dir / "config.json").open("x", encoding="utf-8") as file:
-            json.dump(config, file, ensure_ascii=False, default=str, indent=2)
-    except FileExistsError:
-        parser.error("run directory already contains a pilot configuration")
+    config = json.loads(json.dumps(config, ensure_ascii=False, default=str))
+    config_path = args.run_dir / "config.json"
+    progress_path = args.run_dir / "progress.pt"
+    history = {"updates": [], "matchups": [], "curve": []}
+    trained = updates = collected = 0
+    prior_secs = 0.0
+    if config_path.exists():
+        if not args.resume:
+            parser.error("run directory already contains a pilot configuration")
+        previous = json.loads(config_path.read_text(encoding="utf-8"))
+        if any(previous.get(key) != val for key, val in config.items() if key != "budgets"):
+            parser.error("cannot resume with different candidate, opponents, or training settings")
+        if progress_path.exists():
+            progress = torch.load(progress_path, map_location="cpu", weights_only=True)
+            learner.load_state_dict(progress["model"])
+            optimizer.load_state_dict(progress["optimizer"])
+            history = progress["history"]
+            trained, updates, collected = progress["counts"]
+            prior_secs = progress["elapsed_secs"]
+            rng.bit_generator.state = progress["rng"]
+            subsample.setstate(progress["subsample"])
+            algorithm, keys, pos, gaussian, cached = progress["numpy"]
+            np.random.set_state((algorithm, np.asarray(keys, dtype=np.uint32), pos, gaussian, cached))
+            torch.set_rng_state(progress["torch"])
+            if device.startswith("cuda"):
+                torch.cuda.set_rng_state(progress["cuda"], device)
+            for name, rows in history.items():
+                write_csv(args.run_dir / f"{name}.csv", rows)
+            del progress
+    config_tmp = config_path.with_suffix(".tmp")
+    config_tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    config_tmp.replace(config_path)
 
     with League([deck["cards"], *(entry["cards"] for entry in panel)], [device],
                 min(pool_games, args.runners), max(args.train_games, args.eval_games),
@@ -150,9 +190,24 @@ def main():
                 raise RuntimeError(f"incomplete {phase} rollout")
             return result
 
-        trained = updates = collected = 0
-        start = time.perf_counter()
+        start = time.perf_counter() - prior_secs
+
+        def save_progress(*names):
+            algorithm, keys, pos, gaussian, cached = np.random.get_state()
+            atomic_checkpoint(torch, progress_path, dict(
+                model=learner.state_dict(), optimizer=optimizer.state_dict(), history=history,
+                counts=(trained, updates, collected), elapsed_secs=time.perf_counter() - start,
+                rng=rng.bit_generator.state, subsample=subsample.getstate(),
+                numpy=(algorithm, keys.tolist(), pos, gaussian, cached), torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state(device) if device.startswith("cuda") else None,
+            ))
+            for name in names:
+                write_csv(args.run_dir / f"{name}.csv", history[name])
+
+        evaluated = {row["learner_decisions"] for row in history["curve"]}
         for budget in budgets:
+            if budget < trained or budget in evaluated:
+                continue
             while trained < budget:
                 rollout_started = time.perf_counter()
                 rollout = collect(train_pairs, args.train_games, "train")
@@ -171,11 +226,12 @@ def main():
                     raise RuntimeError(f"unusable PPO update: {stats}")
                 trained += take
                 updates += 1
-                write_csv(args.run_dir / "updates.csv", [
-                    dict(update=updates, learner_decisions=trained, samples=take,
-                         collected_learner_decisions=collected, rollout_secs=round(rollout_secs, 3),
-                         ppo_secs=round(ppo_secs, 3), **stats)
-                ])
+                history["updates"].append(dict(
+                    update=updates, learner_decisions=trained, samples=take,
+                    collected_learner_decisions=collected, rollout_secs=round(rollout_secs, 3),
+                    ppo_secs=round(ppo_secs, 3), **stats,
+                ))
+                save_progress("updates")
                 print(f"  PPO {updates} | {trained:,}/{budget:,} learner decisions | KL {stats['approx_kl']:.4f}",
                       flush=True)
                 del samples
@@ -198,10 +254,11 @@ def main():
                            gpu_peak_mib=round(torch.cuda.max_memory_allocated(device) / 2**20, 1)
                            if device.startswith("cuda") else "",
                            **outcomes.summary())
-            write_csv(args.run_dir / "matchups.csv", matches)
-            write_csv(args.run_dir / "curve.csv", [metrics])
-            torch.save(dict(model=learner.state_dict(), learner_decisions=trained),
-                       args.run_dir / f"learner_{trained}.pt")
+            atomic_checkpoint(torch, args.run_dir / f"learner_{trained}.pt",
+                              dict(model=learner.state_dict(), learner_decisions=trained))
+            history["matchups"].extend(matches)
+            history["curve"].append(metrics)
+            save_progress("matchups", "curve")
             print(f"  eval at {trained:,} | {metrics['wins']}/{metrics['games']} wins "
                   f"({metrics['win_rate']:.1%}) | stalls {metrics['stalls']}", flush=True)
 
