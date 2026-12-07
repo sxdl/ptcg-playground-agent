@@ -98,6 +98,10 @@ touch runs/stage3_search/STOP  # 发给运行中任务的停止信号
 
 Stage 4 对 Stage 3 入围构筑逐个做固定牌表单挑。每组从候选的 Stage 3 checkpoint 和对手的 Stage 2 checkpoint 开始，同一批对局为双方分别提供 PPO 样本。双方用相同的训练决策预算，按里程碑独立评估。换对手时重新加载双方初始权重。
 
+把 `stage4-r100-progress-20261207.tar.gz` 放到仓库的 `runs/stage4-r100-progress/` 后，运行 `bash launch_stage4.sh` 即可自动解包并续训。已解压到该目录的 `stage3/` 和 `stage4/` 也可直接使用。
+
+新建实验时可显式指定输入和运行目录。
+
 ```bash
 STAGE3_DIR=/path/to/stage3_search RUN_DIR=/path/to/stage4 \
   bash launch_stage4.sh --candidate 03822cc73f7886a42fbf
