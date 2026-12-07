@@ -10,35 +10,9 @@ has_progress() {
 }
 
 if [[ -z "${STAGE3_DIR:-}" || -z "${RUN_DIR:-}" ]]; then
-    if ! has_progress "$data_dir"; then
-        data_dir="$progress_dir/stage4-r100-progress"
-        if ! has_progress "$data_dir"; then
-            archive="${STAGE4_PROGRESS_ARCHIVE:-$progress_dir/stage4-r100-progress-20261207.tar.gz}"
-            if [[ ! -f "$archive" ]]; then
-                printf 'Stage 4 progress not found. Upload the archive to %s\n' "$archive" >&2
-                exit 1
-            fi
-            mkdir -p "$progress_dir"
-            (
-                flock 9
-                if has_progress "$data_dir"; then
-                    exit 0
-                fi
-                if [[ -e "$data_dir" ]]; then
-                    printf 'Incomplete Stage 4 directory already exists at %s\n' "$data_dir" >&2
-                    exit 1
-                fi
-                tmp_dir="$(mktemp -d "$progress_dir/.unpack.XXXXXX")"
-                trap 'rm -rf -- "$tmp_dir"' EXIT
-                tar -xzf "$archive" --no-same-owner -C "$tmp_dir"
-                if ! has_progress "$tmp_dir/stage4-r100-progress"; then
-                    printf 'Stage 4 archive is missing inputs or the run configuration.\n' >&2
-                    exit 1
-                fi
-                mv -T -- "$tmp_dir/stage4-r100-progress" "$data_dir"
-            ) 9>"$progress_dir/.extract.lock"
-        fi
-    fi
+    source "$repo_dir/scripts/resolve_training_progress.sh"
+    archive="${STAGE4_PROGRESS_ARCHIVE:-$progress_dir/stage4-r100-progress-20261207.tar.gz}"
+    data_dir="$(resolve_training_progress "$progress_dir" stage4-r100-progress "$archive" has_progress)"
 fi
 
 stage3_dir="${STAGE3_DIR:-$data_dir/stage3}"

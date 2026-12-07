@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ptcg.decks import top_ladder_decks
-from ptcg.league import League, runner_budget
+from ptcg.league import League, runner_budget, select_devices
 from ptcg.scripts.stage3_pilot import atomic_checkpoint, integer_list, write_csv
 from ptcg.scripts.train_league import infer_actions, ppo_update
 
@@ -333,24 +333,6 @@ def run_schedule(args, config, devices):
         stop_children([item[0] for item in active.values()])
         publish(args, config)
     return int(failures > 0)
-
-
-def select_devices(value, cuda_count):
-    if value == "auto":
-        return [f"cuda:{i}" for i in range(cuda_count)] or ["cpu"]
-    devices = []
-    for item in value.split(","):
-        item = item.strip()
-        if item == "cpu":
-            devices.append(item)
-            continue
-        index = item.removeprefix("cuda:")
-        if not index.isdecimal() or int(index) >= cuda_count:
-            raise ValueError(f"device {item!r} unavailable with {cuda_count} visible CUDA devices")
-        devices.append(f"cuda:{int(index)}")
-    if len(set(devices)) != len(devices):
-        raise ValueError("provide each device once")
-    return devices
 
 
 def publish(args, config):

@@ -88,13 +88,16 @@ python -m ptcg.scripts.stage3_pilot \
 
 Stage 3 持续搜索使用第 100 轮的 30 份权重和同目录下的 `stage1_iter2280.pt`。控制进程校准训练预算、生成并筛选不同家族的构筑，再通过冻结对手复赛更新 `leaderboard.csv` 和 `champion.json`。
 
+把 `stage3-r100-progress-20261207.tar.gz` 放到仓库的 `runs/stage3-r100-progress/` 后，运行 `bash launch_stage3.sh` 即可自动解包并续跑。入口默认用全部可见 GPU。短训、续训和复赛按候选并行，每批等齐结果后再晋级和更新榜单。新批次每条生成路线保留一个晋级名额，卡数有余时再让更多不同家族的候选进入完整训练。也可用 `DEVICES` 选卡、`RUNNERS` 指定总 runner 数，或用 `--finalists` 指定目标晋级数。
+
+从已有 Stage 1 和 Stage 2 权重新建搜索时可以指定目录。
+
 ```bash
-python -m ptcg.scripts.stage3_search \
-  --input-dir runs/stage3_inputs --run-dir runs/stage3_search
-touch runs/stage3_search/STOP  # 发给运行中任务的停止信号
+INPUT_DIR=runs/stage3_inputs RUN_DIR=runs/stage3_search bash launch_stage3.sh
+touch runs/stage3_search/STOP
 ```
 
-搜索状态和 PPO 进度保存到运行目录。清除停止文件后，再用相同参数启动会接着跑。
+搜索状态和 PPO 进度保存到运行目录。清除停止文件后，再用相同参数启动会接着跑。Stage 3 的新入围构筑可从自己的 `leaderboard.csv` 和 checkpoint 转入一批新的 Stage 4 测试。
 
 Stage 4 对 Stage 3 入围构筑逐个做固定牌表单挑。每组从候选的 Stage 3 checkpoint 和对手的 Stage 2 checkpoint 开始，同一批对局为双方分别提供 PPO 样本。双方用相同的训练决策预算，按里程碑独立评估。换对手时重新加载双方初始权重。
 

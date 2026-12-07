@@ -39,6 +39,14 @@ def atomic_checkpoint(torch, path, payload):
     temporary.replace(path)
 
 
+def training_identity(config):
+    runtime = {"device", "runners", "run_dir", "deck_file", "opponent_dir"}
+    args = {key: value for key, value in config["args"].items() if key not in runtime}
+    args["init_ckpt"] = Path(args["init_ckpt"]).name
+    return dict(args=args, init_iter=config["init_iter"], candidate=config["candidate"],
+                opponents=config["opponents"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--init-ckpt", type=Path, required=True, help="Stage 1 model checkpoint")
@@ -145,7 +153,7 @@ def main():
         if not args.resume:
             parser.error("run directory already contains a pilot configuration")
         previous = json.loads(config_path.read_text(encoding="utf-8"))
-        if any(previous.get(key) != val for key, val in config.items() if key != "budgets"):
+        if training_identity(previous) != training_identity(config):
             parser.error("cannot resume with different candidate, opponents, or training settings")
         if progress_path.exists():
             progress = torch.load(progress_path, map_location="cpu", weights_only=True)
@@ -159,7 +167,7 @@ def main():
             algorithm, keys, pos, gaussian, cached = progress["numpy"]
             np.random.set_state((algorithm, np.asarray(keys, dtype=np.uint32), pos, gaussian, cached))
             torch.set_rng_state(progress["torch"])
-            if device.startswith("cuda"):
+            if device.startswith("cuda") and progress["cuda"] is not None:
                 torch.cuda.set_rng_state(progress["cuda"], device)
             for name, rows in history.items():
                 write_csv(args.run_dir / f"{name}.csv", rows)

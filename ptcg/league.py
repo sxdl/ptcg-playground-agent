@@ -51,6 +51,24 @@ def runner_budget():
     return max(1, cpus - (cpus + 15) // 16)
 
 
+def select_devices(value, cuda_count):
+    if value == "auto":
+        return [f"cuda:{i}" for i in range(cuda_count)] or ["cpu"]
+    devices = []
+    for item in value.split(","):
+        item = item.strip()
+        if item == "cpu":
+            devices.append(item)
+            continue
+        index = item.removeprefix("cuda:")
+        if not index.isdecimal() or int(index) >= cuda_count:
+            raise ValueError(f"device {item!r} unavailable with {cuda_count} visible CUDA devices")
+        devices.append(f"cuda:{int(index)}")
+    if len(set(devices)) != len(devices):
+        raise ValueError("provide each device once")
+    return devices
+
+
 def growth_memory_available(runners, additional):
     """Compare projected worker RSS to available memory on Linux."""
     if not runners or not Path("/proc/meminfo").is_file():
