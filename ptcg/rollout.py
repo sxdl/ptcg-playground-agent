@@ -1,275 +1,224 @@
-﻿"""Multiprocess self-play rollout: worker processes own games, master batches inference."""
+"""Stage One rollout windows. Every transition has a known successor or outcome."""
 from __future__ import annotations
 
 import multiprocessing as mp
+from multiprocessing.connection import wait
 import random
 import time
-from pathlib import Path
 
 import numpy as np
 
-from . import encode as E
-from .decks import load_sample_deck, load_stage1_training_pool, sample_stage1_pair
+from .stage1_encode import VisibleHistory, encode_decision
 
 
-def _random_action(obs: dict) -> list[int]:
-    sel = obs["select"]
-    n = len(sel["option"])
-    k = min(int(sel["maxCount"]), n)
-    return random.sample(range(n), k)
+def _worker(conn, max_decisions, history_events):
+    from .envs.cg_env import CGGame
 
-
-def _workerproc(worker_id: int, games: int, deck_mode: str,
-                max_decisions: int, conn, seed: int, gid_base: int = 0, pool: list = None):
-    """Own games SEQUENTIALLY (engine supports one active battle per process).
-
-    Parallelism comes from the number of worker processes. Per tick the worker
-    sends at most ONE decision request (its single active game).
-    """
-    rng = random.Random(seed + worker_id * 9176)
-    from ptcg.envs.cg_env import CGGame  # engine import inside worker
-
-    def new_game():
-        for _ in range(30):
-            d0, d1 = sample_stage1_pair(pool, rng, deck_mode)
-            g = CGGame(d0, d1, max_decisions=max_decisions)
-            try:
-                obs = g.reset()
-                return g, obs
-            except RuntimeError:
-                g.close()
-        deck = load_sample_deck()
-        game = CGGame(deck, deck, max_decisions=max_decisions)
-        return game, game.reset()
-
-    game, obs = new_game()
-    gid = gid_base  # unique per worker, unique across respawns
-    local = 0
-    pending_fins: list[dict] = []   # step-phase finishes, flushed next tick
+    game = None
     try:
         while True:
-            msg = conn.recv()
-            if msg == "close":
+            command, payload = conn.recv()
+            if command == "close":
                 break
-            reqs: list = []
-            fins = pending_fins      # flush step-phase finishes
-            pending_fins = []
-            cur = obs.get("current") or {}
-            if obs.get("select") is None or cur.get("result", -1) != -1:
-                fins.append(dict(gid=gid, seat=cur.get("yourIndex", 0),
-                                 result=cur.get("result", -1), done=True))
-                game.close()
-                game, obs = new_game()
-                gid += 1
-            else:
-                feats = E.encode_decision(obs)
-                feats["gid"] = gid
-                feats["seat"] = int(cur.get("yourIndex", 0))
-                feats["action"] = []
-                reqs.append(feats)
-            conn.send({"req": reqs, "fin": fins})
-            rep = conn.recv()
-            if rep == "close":
-                return
-            acts = rep["act"]
-            for action in acts.values():
+            if command == "start":
+                if game is not None:
+                    game.close()
+                game = CGGame(*payload, max_decisions=max_decisions)
+                decks = payload
+                history = VisibleHistory(history_events)
                 try:
-                    res = game.step(action)
-                except (IndexError, ValueError):
-                    res = None
-                    try:
-                        res = game.step(_random_action(obs))
-                    except Exception:
-                        res = None
-                if res is None:
-                    cur2 = obs.get("current") or {}
-                    pending_fins.append(dict(gid=gid, seat=cur2.get("yourIndex", 0),
-                                     result=2, done=True))
-                    game.close()
-                    game, obs = new_game()
-                    gid += 1
+                    obs = game.reset()
+                except RuntimeError as exc:
+                    conn.send((None, {"reason": "deck_rejected", "error": str(exc)}))
                     continue
-                obs = res.obs
-                if res.done:
-                    pending_fins.append(dict(gid=gid, seat=res.current_player,
-                                     result=res.winner, done=True))
-                    game.close()
-                    game, obs = new_game()
-                    gid += 1
-            local += 1
-            if local % 200 == 0:
-                sel = obs.get("select") or {}
-                cur = obs.get("current") or {}
-                print(f"[w{worker_id}] tick={local} gid={gid} turn={cur.get('turn')} "
-                      f"n_opt={len(sel.get('option') or [])} type={sel.get('type')} "
-                      f"minC={sel.get('minCount')} maxC={sel.get('maxCount')} "
-                      f"decisions={game._decisions}", flush=True)
+                result, decisions = -1, 0
+            else:
+                try:
+                    step = game.step(payload)
+                except (IndexError, ValueError) as exc:
+                    conn.send((None, dict(reason="engine_rejected_action", error=repr(exc))))
+                    continue
+                obs, result, decisions = step.obs, step.winner, step.decisions
+            current = obs.get("current") or {}
+            request = None
+            if obs.get("select") is not None and result not in (0, 1, 2):
+                history.observe(obs)
+                request = encode_decision(obs, decks[current["yourIndex"]], history)
+                request["seat"] = int(current["yourIndex"])
+            finish = None
+            if result in (0, 1, 2):
+                finish = dict(terminated=True, result=result, decisions=decisions, reason="terminal")
+            elif result == -2 or request is None:
+                finish = dict(terminated=False, result=None, decisions=decisions,
+                              reason="decision_limit" if result == -2 else "no_successor")
+            conn.send((request, finish))
+    except EOFError:
+        pass
     finally:
-        game.close()
+        if game is not None:
+            game.close()
+        conn.close()
 
 
 class RolloutCollector:
-    """Master-side collector with a watchdog.
+    WORKER_TIMEOUT = 120.0
 
-    Workers each own ONE active game (engine constraint). The master batches
-    inference across workers. A watchdog respawns workers that stop responding
-    (e.g. engine native hang inside battle_select), so a single stuck game can
-    never freeze the whole training run.
-    """
+    def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None):
+        self.ctx = mp.get_context("spawn")
+        self.rng = random.Random(seed)
+        self.action_rng = np.random.default_rng(seed)
+        self.max_decisions, self.sampler = max_decisions, sampler
+        self.history_events = history_events
+        self.opponents = opponents
+        self.next_gid = 0
+        self.offset = 0
+        self.slots = [self._spawn() for _ in range(n_workers)]
 
-    WORKER_TIMEOUT = 120.0     # seconds without a reply -> respawn worker
-    HEARTBEAT = 60.0           # master progress print interval
-
-    def __init__(self, n_workers: int, games_per_worker: int, deck_mode: str = "pool",
-                  max_decisions: int = 1000, seed: int = 0, deck_pool: list | None = None):
-        ctx = mp.get_context("spawn")
-        if deck_pool is None:
-            deck_pool = load_stage1_training_pool(deck_mode)
-        self.deck_pool = deck_pool
-        self.n_slots = n_workers
-        self.games_per_worker = games_per_worker
-        self.deck_mode = deck_mode
-        self.max_decisions = max_decisions
-        self.seed = seed
-        self.gid_base_counter = 1_000_000   # respawned workers get unique gid spaces
-        self.slots: list[dict] = []
-        for w in range(n_workers):
-            self.slots.append(self._spawn_slot(w))
-        self.n_games = n_workers * games_per_worker
-        for s in self.slots:
-            s["conn"].send({"tick": 0})
-
-    # -- worker lifecycle --------------------------------------------------
-    def _spawn_slot(self, slot_id: int) -> dict:
-        ctx = mp.get_context("spawn")
-        gid_base = self.gid_base_counter
-        self.gid_base_counter += 1_000_000
-        parent, child = ctx.Pipe()
-        proc = ctx.Process(
-            target=_workerproc,
-            args=(slot_id, self.games_per_worker, self.deck_mode,
-                  self.max_decisions, child, self.seed + 1000 * slot_id, gid_base,
-                  self.deck_pool),
-            daemon=True)
+    def _spawn(self):
+        parent, child = self.ctx.Pipe()
+        proc = self.ctx.Process(target=_worker, args=(child, self.max_decisions, self.history_events), daemon=True)
         proc.start()
         child.close()
-        return dict(slot=slot_id, conn=parent, proc=proc,
-                    last_seen=time.time(), outstanding=False, req_time=None)
+        return dict(conn=parent, proc=proc, request=None, decisions=0)
 
-    def _kill_slot(self, s: dict):
+    @staticmethod
+    def _stop(slot):
+        proc, conn = slot["proc"], slot["conn"]
         try:
-            s["proc"].terminate()
-        except Exception:
+            conn.send(("close", None))
+        except OSError:
             pass
-        try:
-            s["conn"].close()
-        except Exception:
-            pass
-
-    def _respawn_slot(self, s: dict):
-        print(f"[master] worker slot {s['slot']} unresponsive {self.WORKER_TIMEOUT:.0f}s "
-              f"(last gid={s.get('last_gid')}) -> respawning", flush=True)
-        self._kill_slot(s)
-        new = self._spawn_slot(s["slot"])
-        new["conn"].send({"tick": 0})
-        self.slots[s["slot"]] = new
+        conn.close()
+        proc.join(timeout=0.3)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
 
     def close(self):
-        for s in self.slots:
+        for slot in self.slots:
+            self._stop(slot)
+
+    def _exchange(self, commands):
+        pending = {self.slots[i]["conn"]: i for i in commands}
+        responses = {}
+        for conn, i in list(pending.items()):
             try:
-                s["conn"].send("close")
-            except Exception:
-                pass
-        for s in self.slots:
-            s["proc"].join(timeout=3)
-            if s["proc"].is_alive():
-                s["proc"].terminate()
-
-    # -- collection --------------------------------------------------------
-    def collect(self, net, device, target_samples: int, deterministic: bool = False):
-        """Drive workers until target_samples decisions are collected (plus finishes)."""
-        samples: list[dict] = []
-        fins: list[dict] = []
-        ticks = 0
-        t0 = time.time()
-        last_hb = t0
-        stalled = False
-        while len(samples) < target_samples:
-            now = time.time()
-            # watchdog: respawn unresponsive workers
-            for s in self.slots:
-                if s["outstanding"] and now - s["req_time"] > self.WORKER_TIMEOUT:
-                    self._respawn_slot(s)
-            # heartbeat (+ master RSS memory watch: OOM/leak detector)
-            if now - last_hb > self.HEARTBEAT:
-                outst = sum(1 for s in self.slots if s["outstanding"])
-                rss = ""
-                try:
-                    for line in open("/proc/self/status"):
-                        if line.startswith("VmRSS"):
-                            rss = " rss=" + line.split(":")[1].strip()
-                            break
-                except Exception:
-                    pass
-                print(f"[master] t={now - t0:.0f}s samples={len(samples)} fins={len(fins)} "
-                      f"ticks={ticks} outstanding={outst}/{len(self.slots)}{rss}", flush=True)
-                last_hb = now
-            # 1) drain all pending messages, accumulate cross-connection batch
-            msg_by_conn = []
-            for s in self.slots:
-                c = s["conn"]
-                while c.poll():
-                    ticks += 1
-                    s["last_seen"] = time.time()
-                    s["outstanding"] = False   # worker spoke -> responsive again
-                    try:
-                        msg = c.recv()
-                    except (EOFError, ConnectionResetError):
-                        print(f"[master] worker slot {s['slot']} died -> respawning", flush=True)
-                        self._respawn_slot(s)
-                        break
-                    for f in msg["fin"]:
-                        fins.append(f)
-                    if msg["req"]:
-                        msg_by_conn.append((s, msg["req"]))
-            if not msg_by_conn:
-                time.sleep(0.002)
-                continue
-            # 2) one batched forward for all accumulated decisions
-            all_reqs = [rq for _, rl in msg_by_conn for rq in rl]
-            batch = {k: [rq[k] for rq in all_reqs] for k in
-                     ("global", "token_feat", "token_cid", "token_mask",
-                      "opt_feat", "opt_cid", "n_opt", "min_count", "max_count")}
-            tb = {k: torch_stack(v) for k, v in batch.items()}
-            tb = to_device(tb, device)
-            acts, vals = net.act(tb, deterministic=deterministic)
-            # 3) split actions back per connection and reply
-            i0 = 0
-            for s, rl in msg_by_conn:
-                out = {}
-                for rq in rl:
-                    a = acts[i0]
-                    rq["action"] = a
-                    rq["value"] = float(vals[i0])
-                    samples.append(rq)
-                    out[rq["gid"]] = a
-                    s["last_gid"] = rq["gid"]
-                    i0 += 1
-                s["outstanding"] = True
-                s["req_time"] = time.time()
-                s["conn"].send({"act": out})
-                s["conn"].send({"tick": 1})
-            if time.time() - t0 > 1800 and len(samples) > 0:
+                conn.send(commands[i])
+            except OSError:
+                responses[i] = (None, None)
+                del pending[conn]
+        deadline = time.monotonic() + self.WORKER_TIMEOUT
+        while pending:
+            ready = wait(list(pending), timeout=max(0, deadline - time.monotonic()))
+            if not ready:
                 break
-        self.last_debug = dict(ticks=ticks, fins=len(fins), samples=len(samples),
-                               t=round(time.time() - t0, 1))
-        return samples, fins
+            for conn in ready:
+                i = pending.pop(conn)
+                try:
+                    responses[i] = conn.recv()
+                except OSError:
+                    responses[i] = (None, None)
+                except EOFError:
+                    responses[i] = (None, None)
+        responses.update({i: (None, None) for i in pending.values()})
+        return responses
 
+    def _start(self, indices):
+        pending = indices
+        for _ in range(30):
+            commands = {}
+            for i in pending:
+                opponent = self.opponents.choose(self.rng) if self.opponents is not None else None
+                learner = self.rng.randrange(2)
+                pair = [self.sampler.draw(self.rng, learner == seat) for seat in range(2)]
+                self.slots[i].update(gid=self.next_gid, decisions=0, opponent=opponent, learner=learner,
+                                     deck_ids=tuple(deck["id"] for deck in pair))
+                self.next_gid += 1
+                commands[i] = ("start", tuple(deck["cards"] for deck in pair))
+            pending = []
+            for i, (request, finish) in self._exchange(commands).items():
+                if finish is None and request is not None:
+                    self.slots[i]["request"] = request
+                else:
+                    pending.append(i)
+                    if finish is None:
+                        self._stop(self.slots[i])
+                        self.slots[i] = self._spawn()
+                    else:
+                        print(f"[rollout] start failed: {finish}", flush=True)
+            if not pending:
+                return
+        raise RuntimeError("could not start legal Stage One games after 30 attempts")
 
-def torch_stack(xs):
-    import torch
-    return torch.from_numpy(np.stack(xs))
-
-
-def to_device(tb, device):
-    return {k: v.to(device) for k, v in tb.items()}
+    def collect(self, net, device, target_samples):
+        samples, finishes, tails = [], [], {}
+        learned = 0
+        failures = 0
+        while learned < target_samples:
+            size = min(len(self.slots), target_samples - learned)
+            indices = [(self.offset + j) % len(self.slots) for j in range(size)]
+            self.offset = (self.offset + size) % len(self.slots)
+            self._start([i for i in indices if self.slots[i]["request"] is None])
+            groups = {}
+            for i in indices:
+                slot = self.slots[i]
+                key = slot["opponent"] if slot["learner"] != slot["request"]["seat"] else None
+                groups.setdefault(key, []).append(i)
+            inferences, on_policy = {}, set(groups.get(None, ()))
+            for key, group in groups.items():
+                requests = [self.slots[i]["request"] for i in group]
+                actor = net if key is None else self.opponents.get(key)
+                results = actor.infer(requests, device, self.action_rng)
+                if key is not None:
+                    # GAE crosses opponent actions using the main critic's legal observation.
+                    values = net.infer(requests, device, self.action_rng, values_only=True)
+                    results = [(action, value, logp, ent, steps)
+                               for (action, _, logp, ent, steps), value in zip(results, values)]
+                inferences.update(zip(group, results))
+            responses = self._exchange({i: ("step", inferences[i][0]) for i in indices})
+            for i in indices:
+                slot = self.slots[i]
+                gid = slot["gid"]
+                request, finish = responses[i]
+                before = slot["request"]
+                action, value, logp, ent, ent_steps = inferences[i]
+                deck_ids = slot["deck_ids"]
+                learner_decks = deck_ids if slot["opponent"] is None else (deck_ids[slot["learner"]],)
+                context = dict(gid=gid, historical_opponent=slot["opponent"] is not None, deck_ids=deck_ids,
+                               learner_decks=learner_decks, learner=slot["learner"])
+                if finish is not None and finish["reason"] == "engine_rejected_action":
+                    raise RuntimeError(f"engine rejected legal selection {action}: {finish['error']}")
+                if request is None and (finish is None or not finish["terminated"]):
+                    # No verified successor for this action. The last verified state
+                    # can still bootstrap earlier decisions in this window.
+                    tails[gid] = before
+                    finishes.append(dict(context, terminated=False, result=None, decisions=slot["decisions"],
+                                         reason="worker_failure" if finish is None else finish["reason"]))
+                    self._stop(slot)
+                    self.slots[i] = self._spawn()
+                    failures += 1
+                    if failures > max(8, 2 * len(self.slots)):
+                        raise RuntimeError("repeated engine failures in Stage One rollout")
+                    continue
+                if i in on_policy:
+                    samples.append(dict(before, gid=gid, action=action, selection_length=len(action), value=value,
+                                        old_logp=logp, normalized_entropy_sum=ent, entropy_steps=ent_steps,
+                                        on_policy=True, deck_id=deck_ids[before["seat"]]))
+                else:
+                    samples.append(dict(gid=gid, seat=before["seat"], value=value, on_policy=False))
+                learned += i in on_policy
+                slot["decisions"] += 1
+                slot["request"] = request if finish is None else None
+                if finish is not None:
+                    finishes.append(dict(finish, **context))
+                if request is None:
+                    tails.pop(gid, None)
+                else:
+                    tails[gid] = request
+        # Only trajectories collected in this window need values. The successor
+        # requests remain waiting for the next rollout version to act on them.
+        active = {sample["gid"] for sample in samples}
+        tails = {gid: request for gid, request in tails.items() if gid in active}
+        values = net.infer(list(tails.values()), device, self.action_rng, values_only=True) if tails else []
+        bootstrap = {gid: (request["seat"], value) for (gid, request), value in zip(tails.items(), values)}
+        return samples, finishes, bootstrap

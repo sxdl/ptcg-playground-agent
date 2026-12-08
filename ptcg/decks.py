@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import random
 from collections import defaultdict
 from functools import lru_cache
@@ -44,7 +45,7 @@ def load_deck_pool() -> list[dict]:
 
 
 def load_stage1_deck_pool(extra_sources: list[Path] | tuple[Path, ...] = (), *,
-                          snapshot: Path | None = None) -> list[dict]:
+                          snapshot: Path | None = None, include_metadata: bool = False) -> list[dict]:
     """Merge Stage 1 sources, or reuse the exact pool saved for an existing run."""
     if snapshot is not None and snapshot.exists():
         return json.loads(snapshot.read_text(encoding="utf-8"))
@@ -73,12 +74,17 @@ def load_stage1_deck_pool(extra_sources: list[Path] | tuple[Path, ...] = (), *,
         if len(cards) != 60 or any(type(card) is not int or card <= 0 for card in cards) or not archetype:
             raise ValueError(f"invalid Stage 1 deck: {deck.get('id', archetype)}")
         key = tuple(sorted(cards))
+        matches = max(int(deck.get("matches") or 0), merged.get(key, {}).get("matches", 0)) if include_metadata else 0
         if key in merged and merged[key]["archetype"] != "Unknown":
+            if include_metadata:
+                merged[key]["matches"] = matches
             continue
         archetype_key = tuple(sorted(part.strip().replace("’", "'").casefold()
                                      for part in archetype.split("/")))
         label = archetypes.setdefault(archetype_key, archetype)
         merged[key] = {"archetype": label, "cards": cards}
+        if include_metadata:
+            merged[key].update(id=stage1_deck_id(cards), matches=matches)
 
     pool = list(merged.values())
     if snapshot is not None:
@@ -100,13 +106,21 @@ def save_deck_snapshot(pool, snapshot: Path):
             temporary_path.unlink(missing_ok=True)
 
 
-def load_stage1_training_pool(deck_mode: str, extra_sources=(), *, snapshot: Path | None = None) -> list[dict]:
+def stage1_deck_id(cards):
+    canonical = ",".join(map(str, sorted(cards))).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()[:20]
+
+
+def load_stage1_training_pool(deck_mode: str, extra_sources=(), *, snapshot: Path | None = None,
+                              include_metadata: bool = False) -> list[dict]:
     """Resolve the same candidate pool for each Stage 1 trainer."""
     if deck_mode not in ("sample", "ladder") or (snapshot is not None and snapshot.exists()):
-        return load_stage1_deck_pool(extra_sources, snapshot=snapshot)
+        return load_stage1_deck_pool(extra_sources, snapshot=snapshot, include_metadata=include_metadata)
 
     pool = ([dict(archetype="Sample", cards=load_sample_deck())]
             if deck_mode == "sample" else top_ladder_decks())
+    if include_metadata:
+        pool = [dict(deck, id=stage1_deck_id(deck["cards"]), matches=int(deck.get("matches") or 0)) for deck in pool]
     if snapshot is not None:
         save_deck_snapshot(pool, snapshot)
     return pool

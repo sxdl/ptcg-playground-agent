@@ -1,116 +1,124 @@
-﻿"""PPO update: per-game GAE with seat sign-flips + clipped objective (single & DDP)."""
+"""Signed returns and sample-weighted Stage One PPO."""
 from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
 
 import numpy as np
 import torch
 
-GAMMA = 0.999
-CLIP = 0.2
-VF_COEF = 0.5
-ENT_COEF = 1e-4
+# Also used by the legacy league trainer.
+GAMMA, CLIP, VF_COEF, ENT_COEF = 0.999, 0.2, 0.5, 1e-4
 
 
-def compute_gae(samples, fins: dict[int, dict], bootstrap: dict[int, tuple]):
-    """Attach 'adv'/'ret' to each sample (acting seat's perspective).
+@dataclass(frozen=True)
+class PPOConfig:
+    gamma: float = GAMMA
+    gae_lambda: float = 0.99
+    advantage: str = "gae"
+    clip_epsilon: float = CLIP
+    value_coef: float = VF_COEF
+    entropy_coef: float = ENT_COEF
+    gradient_clip: float = 1.0
 
-    samples: this window's decisions (arrival order, have gid/seat/value).
-    fins: gid -> finish report for games ENDED in this window (result: 0/1/2).
-    bootstrap: gid -> (seat, value) carried from previous window for running games.
-    Returns new bootstrap for games still running.
-    """
-    by_game: dict[int, list] = {}
-    for s in samples:
-        by_game.setdefault(s["gid"], []).append(s)
 
-    new_boot: dict[int, tuple] = {}
-    for g, seq in by_game.items():
-        fin = fins.get(g)
-        last = seq[-1]
-        rewards = [0.0] * len(seq)
-        if fin is not None:
-            res = fin["result"]
-            rewards[-1] = 0.0 if res == 2 else (1.0 if res == last["seat"] else -1.0)
-            G = 0.0                       # terminal: no bootstrap
+def compute_gae(samples, finishes, bootstrap, config=PPOConfig()):
+    """Use the next decision state's seat to transport zero-sum values."""
+    trajectories = defaultdict(list)
+    for sample in samples:
+        trajectories[sample["gid"]].append(sample)
+    for gid, trajectory in trajectories.items():
+        finish = finishes.get(gid)
+        terminated = finish is not None and finish["terminated"]
+        last = trajectory[-1]
+        reward = 0.0
+        if terminated:
+            result = finish["result"]
+            if result not in (0, 1, 2):
+                raise ValueError(f"invalid terminal result {result}")
+            reward = 0.0 if result == 2 else (1.0 if result == last["seat"] else -1.0)
+            next_seat, next_value = last["seat"], 0.0
         else:
-            boot = bootstrap.get(g)
-            if boot is None:
-                G = 0.0
-                G_seat = last["seat"]
+            next_seat, next_value = bootstrap[gid]
+        advantage, discounted = 0.0, next_value
+        for sample in reversed(trajectory):
+            value = sample["value"]
+            sign = 1 if next_seat == sample["seat"] else -1
+            discount = sign * config.gamma
+            if config.advantage == "gae":
+                delta = reward + discount * next_value - value
+                advantage = delta + discount * config.gae_lambda * advantage
+                target = value + advantage
             else:
-                b_seat, b_val = boot
-                G = b_val * (1.0 if b_seat == last["seat"] else -1.0)
-                G_seat = last["seat"]
-
-        # backward with seat flips
-        seat_next = last["seat"]
-        for t in range(len(seq) - 1, -1, -1):
-            s = seq[t]
-            flip = 1.0 if seat_next == s["seat"] else -1.0
-            G = rewards[t] + GAMMA * G * flip
-            s["ret"] = G
-            s["adv"] = G - s["value"]
-            seat_next = s["seat"]
-        if fin is None:
-            new_boot[g] = (last["seat"], last["value"])
-    return new_boot
+                discounted = reward + discount * discounted
+                target = discounted
+                advantage = target - value
+            sample.update(adv=advantage, ret=target)
+            next_seat, next_value = sample["seat"], value
+            reward = 0.0
 
 
-def compute_old_logp(net, samples, device, minibatch: int = 4096):
-    with torch.no_grad():
-        for start in range(0, len(samples), minibatch):
-            mb = samples[start : start + minibatch]
-            batch = net.collate(mb)
-            batch = {k: v.to(device) for k, v in batch.items()}
-            logp, _, _ = net.evaluate(batch)
-            for j, s in enumerate(mb):
-                s["old_logp"] = float(logp[j])
-
-
-def ppo_update(collate_net, forward_net, opt, samples, device, rank: int = 0, world: int = 1,
-               epochs: int = 2, minibatch: int = 2048):
-    adv = np.array([s["adv"] for s in samples], dtype=np.float32)
-    finite = np.isfinite(adv)
-    n_bad = int((~finite).sum())
-    if n_bad:
-        print(f"[train] dropping {n_bad} samples with non-finite advantages", flush=True)
-        samples = [s for s, f in zip(samples, finite) if f]
-        adv = adv[finite]
-    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-    for i, s in enumerate(samples):
-        s["adv_n"] = float(adv[i])
-
-    my_idx = [i for i in range(len(samples)) if i % world == rank]
-    stats = dict(pi_loss=0.0, v_loss=0.0, ent=0.0, steps=0)
+def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
+               epochs=2, minibatch=2048, config=PPOConfig(), seed=0):
+    columns = samples.columns
+    if not len(columns) or not np.isfinite(columns).all():
+        raise FloatingPointError("PPO requires finite advantages, targets, values and rollout log probabilities")
+    adv, targets, old_logp, old_values = columns.T
+    normalized = (adv - adv.mean()) / max(adv.std(), 1e-8)
+    targets_var = targets.var()
+    explained = float(1 - (targets - old_values).var() / targets_var) if targets_var > 0 else None
+    rng = np.random.default_rng(seed)
+    deck_totals = torch.zeros((len(samples.decks), 6), dtype=torch.float64, device=device)
+    steps = 0
     for _ in range(epochs):
-        perm = np.random.permutation(len(my_idx))
-        mb_size = max(1, minibatch // world)
-        chunks = [my_idx[i : i + mb_size] for i in range(0, len(my_idx), mb_size)]
-        for ch in chunks:
-            mb = [samples[i] for i in ch]
-            batch = collate_net.collate(mb)
-            batch = {k: v.to(device) for k, v in batch.items()}
-            from .model import PolicyValueNet
-            logits, value, mask = forward_net(batch)
-            logp, ent, value = PolicyValueNet.losses_from_outputs(logits, value, mask, batch)
-            old = torch.tensor([s["old_logp"] for s in mb], device=device)
-            advn = torch.tensor([s["adv_n"] for s in mb], device=device)
-            ret = torch.tensor([s["ret"] for s in mb], device=device)
-            ratio = (logp - old).clamp(-40.0, 40.0).exp().clamp(1e-8, 10.0)  # bound A<0 ratio hole
-            s1 = ratio * advn
-            s2 = torch.clamp(ratio, 1 - CLIP, 1 + CLIP) * advn
-            pi_loss = -torch.min(s1, s2).mean()
-            v_loss = 0.5 * (value - ret).pow(2).mean()
-            loss = pi_loss + VF_COEF * v_loss - ENT_COEF * ent
-            if not torch.isfinite(loss):
-                print(f"[train] non-finite loss in minibatch -> skipped "
-                      f"(pi={float(pi_loss):.3e} v={float(v_loss):.3e})", flush=True)
-                opt.zero_grad(set_to_none=True)
-                continue
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(forward_net.parameters(), 1.0)
-            opt.step()
-            stats["pi_loss"] += float(pi_loss); stats["v_loss"] += float(v_loss)
-            stats["ent"] += float(ent); stats["steps"] += 1
-    n = max(stats["steps"], 1)
-    return {k: stats[k] / n for k in ("pi_loss", "v_loss", "ent")} | dict(steps=n)
+        order = rng.permutation(len(samples))
+        for start in range(0, len(order), minibatch):
+            global_indices = order[start:start + minibatch]
+            local = global_indices[rank::world]
+            # A short tail still participates in DDP on every rank.
+            actual = len(local)
+            if not actual:
+                local = global_indices[:1]
+            batch = {key: value.to(device) for key, value in raw.collate([samples[i] for i in local]).items()}
+            scores, values = network(batch)
+            logp, entropy = raw.statistics(scores, batch)
+            delta = logp - torch.as_tensor(old_logp[local], device=device)
+            advantage = torch.as_tensor(normalized[local], device=device)
+            target = torch.as_tensor(targets[local], device=device)
+            ratio = delta.exp()
+            clipped = ratio.clamp(1 - config.clip_epsilon, 1 + config.clip_epsilon)
+            policy = -torch.minimum(ratio * advantage, clipped * advantage)
+            value_loss = (values - target).square()
+            loss = (policy + config.value_coef * value_loss - config.entropy_coef * entropy)
+            valid = (torch.isfinite(loss).all() & torch.isfinite(ratio).all()).to(torch.int32)
+            if world > 1:
+                torch.distributed.all_reduce(valid, op=torch.distributed.ReduceOp.MIN)
+            if not valid.item():
+                raise FloatingPointError("non-finite PPO objective")
+            optimizer.zero_grad(set_to_none=True)
+            (loss[:actual].sum() * (world / len(global_indices))).backward()
+            grad = torch.nn.utils.clip_grad_norm_(network.parameters(), config.gradient_clip,
+                                                 error_if_nonfinite=True)
+            optimizer.step()
+            with torch.no_grad():
+                kl = delta.expm1() - delta
+                clipped_mask = (ratio - 1).abs() > config.clip_epsilon
+                metrics = torch.stack((policy, value_loss, entropy, kl, clipped_mask, grad.expand(len(local))), dim=1)
+                indices = torch.as_tensor(samples.deck_indices[local[:actual]], dtype=torch.long, device=device)
+                deck_totals.index_add_(0, indices, metrics[:actual])
+            steps += 1
+    if world > 1:
+        torch.distributed.all_reduce(deck_totals)
+    names = ("policy_loss", "value_loss", "entropy", "approximate_kl", "clip_fraction", "gradient_norm")
+    totals = deck_totals.cpu().numpy()
+    counts = np.bincount(samples.deck_indices)
+    errors = targets - old_values
+    per_deck = {}
+    order = np.argsort(samples.deck_indices, kind="stable")
+    groups = np.split(order, counts.cumsum()[:-1])
+    for name, group, metrics in zip(samples.decks, groups, totals):
+        variance = targets[group].var()
+        per_deck[str(name)] = dict(zip(names, (metrics / (len(group) * epochs)).tolist()),
+                                   explained_variance=float(1 - errors[group].var() / variance) if variance > 0 else None)
+    return dict(zip(names, (totals.sum(axis=0) / (len(samples) * epochs)).tolist()),
+                explained_variance=explained, steps=steps), per_deck

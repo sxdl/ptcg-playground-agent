@@ -1,218 +1,296 @@
-﻿"""PPO self-play training (single GPU or torchrun multi-GPU).
-
-Single GPU (4060Ti validation):
-  python -m ptcg.scripts.train --games 256 --workers 16 --samples-per-iter 16384 --iters 50
-
-8x GPU (stage1, via torchrun):
-  torchrun --nproc_per_node=8 -m ptcg.scripts.train \
-      --games 4096 --workers 64 --samples-per-iter 131072 --iters 200000
-"""
+"""Stage One shared-policy PPO (single device or single-node torchrun)."""
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from dataclasses import asdict, fields
 import json
+import math
 import os
-import time
 from pathlib import Path
-
-import numpy as np
-import torch
-
-from ptcg.decks import load_sample_deck, load_stage1_training_pool
-from ptcg.encode import encode_decision
-from ptcg.model import PolicyValueNet
-from ptcg.ppo import compute_gae, compute_old_logp, ppo_update
-from ptcg.rollout import RolloutCollector
+import tempfile
+import time
 
 
 class NetAgent:
-    """Greedy policy agent for arena evaluation."""
+    """Greedy agent for legacy arena and inspection tools."""
 
     def __init__(self, net, device):
         self.net, self.device = net, device
 
     def act(self, obs):
-        feats = encode_decision(obs)
-        feats["action"] = []
-        batch = self.net.collate([feats])
-        batch = {k: v.to(self.device) for k, v in batch.items()}
-        acts, _ = self.net.act(batch, deterministic=True)
-        return acts[0]
+        from ptcg.encode import encode_decision
+
+        feats = dict(encode_decision(obs), action=[])
+        batch = {k: v.to(self.device) for k, v in self.net.collate([feats]).items()}
+        actions, _ = self.net.act(batch, deterministic=True)
+        return actions[0]
 
 
-def quick_arena(net, device, games: int, deck) -> float:
-    from ptcg.agents import RandomAgent
-    from ptcg.envs.cg_env import play_game
-    wins = 0
-    for i in range(games):
-        rnd = RandomAgent(seed=1234 + i)
-        w, _, _ = play_game(deck, deck, NetAgent(net, device), rnd)
-        wins += 1 if w == 0 else 0
-    return wins / max(games, 1)
+def _save(torch, path, payload):
+    temporary = path.with_suffix(".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
 
 
-def run(args, rank: int = 0, world: int = 1, group=None):
-    backend = os.environ.get("PTCG_BACKEND", "nccl")
-    if backend == "gloo" or not torch.cuda.is_available():
-        device = "cpu"
-    else:
-        device = f"cuda:{rank % torch.cuda.device_count()}"
-    torch.manual_seed(args.seed + rank)
-    net = PolicyValueNet().to(device)
-    if world > 1:
-        net = torch.nn.parallel.DistributedDataParallel(net, device_ids=[rank] if device.startswith("cuda") else None)
-    raw = net.module if world > 1 else net
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+def run(args, rank=0, world=1):
+    import torch
 
-    run_dir = Path(args.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
-    # crash forensics: on SIGABRT/SEGSEGV etc., dump all Python thread stacks to persistent disk
-    import faulthandler
-    fh_file = open(run_dir / f"faulthandler_rank{rank}.log", "w")
-    faulthandler.enable(file=fh_file, all_threads=True)
-    start_it = 1
-    ck_path = run_dir / "ckpt_latest.pt"
-    if ck_path.exists():
-        ck = torch.load(ck_path, map_location=device)
-        if ck.get("algorithm", "ppo") != "ppo":
-            raise ValueError("this run directory contains a checkpoint from another trainer")
-        if (run_dir / "deck_pool.json").exists() and ck.get("args", {}).get("deck_mode", args.deck_mode) != args.deck_mode:
-            raise ValueError("resume requires the original deck mode")
-        if not args.no_resume:
-            raw.load_state_dict(ck["model"])
-            opt.load_state_dict(ck["opt"])
-            start_it = ck["iter"] + 1
-            if rank == 0:
-                print(f"resumed from {ck_path} at iter {start_it}")
-    if rank == 0:
-        print(f"device={device} world={world} params={sum(p.numel() for p in raw.parameters()):,}")
+    from ptcg.decks import load_stage1_training_pool
+    from ptcg.ppo import PPOConfig, compute_gae, ppo_update
+    from ptcg.rollout import RolloutCollector
+    from ptcg.stage1_model import CHECKPOINT_FORMAT, ModelConfig, StageOneNet
+    from ptcg.stage1_opponents import HistoricalPool
+    from ptcg.stage1_eval import EvaluationPolicy, evaluate, freeze_panel, load_opponents
+    from ptcg.stage1_data import RolloutRows
+    from ptcg.stage1_metrics import training_metrics
+    from ptcg.stage1_sampling import DeckSampler, SamplingConfig
 
-    log_path = run_dir / "log.jsonl"
-    collector = None
-    if rank == 0:
-        snapshot = run_dir / "deck_pool.json"
-        deck_pool = load_stage1_training_pool(args.deck_mode, [Path(p) for p in args.deck_source], snapshot=snapshot)
-        archetypes = len({deck["archetype"] for deck in deck_pool})
-        print(f"Stage 1 deck pool: {len(deck_pool)} decks, {archetypes} archetypes ({snapshot})", flush=True)
-        collector = RolloutCollector(n_workers=args.workers,
-                                     games_per_worker=args.games // args.workers,
-                                     deck_mode=args.deck_mode,
-                                     max_decisions=args.max_decisions, seed=args.seed,
-                                     deck_pool=deck_pool)
-
-    best_wr, bootstrap = -1.0, {}
-    for it in range(start_it, args.iters + 1):
-        t0 = time.time()
-        stop = False
+    device = args.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        device = str(torch.device("cuda", torch.cuda.current_device()))
+    torch.set_num_threads(args.torch_threads)
+    torch.manual_seed(args.seed)
+    model_config = ModelConfig(**{field.name: getattr(args, field.name) for field in fields(ModelConfig)})
+    raw = StageOneNet(model_config).to(device)
+    network = (torch.nn.parallel.DistributedDataParallel(
+        raw, device_ids=[torch.cuda.current_device()] if device.startswith("cuda") else None)
+        if world > 1 else raw)
+    optimizer = torch.optim.AdamW(raw.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: 1 if args.lr_schedule == "constant" else max(0, 1 - step / args.lr_decay_iters))
+    config = PPOConfig(**{field.name: getattr(args, field.name) for field in fields(PPOConfig)})
+    directory = Path(args.run_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint = directory / "ckpt_latest.pt"
+    start = 1
+    deck_ema = None
+    if checkpoint.exists():
+        ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if ck.get("format") != CHECKPOINT_FORMAT or ck.get("model_config") != asdict(model_config):
+            raise ValueError(f"{checkpoint} uses an incompatible format. Use a new Stage One PPO directory.")
+        changed = [k for k, v in ck["args"].items()
+                   if k not in {"iters", "workers", "device", "torch_threads", "save_every"}
+                   and v != getattr(args, k)]
+        if changed:
+            raise ValueError(f"resume configuration changed: {', '.join(changed)}")
+        raw.load_state_dict(ck["model"], strict=True)
+        optimizer.load_state_dict(ck["optimizer"])
+        scheduler.load_state_dict(ck["scheduler"])
+        deck_ema = ck.get("deck_ema")
+        start = ck["iter"] + 1
+        del ck
+    elif args.init_legacy:
+        legacy = torch.load(args.init_legacy, map_location="cpu", weights_only=True)
+        report = raw.initialize_from_legacy(legacy.get("model", legacy))
         if rank == 0:
-            samples, fins = collector.collect(raw, device, args.samples_per_iter)
-            import math
-            n0 = len(samples)
-            samples = [s for s in samples if math.isfinite(s.get("value", 0.0))]
-            if len(samples) != n0:
-                print(f"[train] dropped {n0 - len(samples)} samples with non-finite values", flush=True)
-            dbg = getattr(collector, "last_debug", None)
-            if dbg and dbg["fins"] == 0:
-                print("[diag] zero finishes:", dbg)
-            if not samples:
-                stop = True
-            else:
-                compute_old_logp(raw, samples, device)
-                fin_map = {f["gid"]: f for f in fins}
-                bootstrap = compute_gae(samples, fin_map, bootstrap)
-                if world > 1:
-                    # node-local temp file: never hang on network-mounted disk writes
-                    torch.save(dict(samples=samples, fins=fins, log=dict(
-                        games_done=len(fins),
-                        p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3))),
-                        "/tmp/ptcg_handoff.pt")
+            print(json.dumps(dict(legacy_checkpoint=args.init_legacy, **report)), flush=True)
+    if start > args.iters:
+        return
+
+    with ExitStack() as stack:
+        collector = None
+        exchange = [None]
+        if rank == 0:
+            pool = load_stage1_training_pool(args.deck_mode, [Path(p) for p in args.deck_source],
+                                             snapshot=directory / "deck_pool.json", include_metadata=True)
+            if not pool or max(card for deck in pool for card in deck["cards"]) >= args.num_cards:
+                raise ValueError("deck pool is empty or has card IDs outside the configured vocabulary")
+            sampling = SamplingConfig(**{field.name: getattr(args, field.name) for field in fields(SamplingConfig)})
+            sampler = DeckSampler(pool, sampling, random_decks=args.deck_mode == "random", ema=deck_ema)
+            print(json.dumps(dict(parameters=sum(p.numel() for p in raw.parameters()), deck_count=len(pool),
+                                  device=device, world=world)), flush=True)
+            opponents = None
+            if args.self_play == "historical":
+                opponents = HistoricalPool(directory / "checkpoints", args.opponent_pool_size,
+                                           args.opponent_weights, model_config, device,
+                                           cache_size=args.opponent_gpu_cache, through=start - 1,
+                                           interval=args.opponent_save_every)
+            panel, evaluation_opponents = None, None
+            if args.eval_panel:
+                panel = freeze_panel(args.eval_panel, directory / "evaluation_pool")
+                evaluation_opponents = load_opponents(panel, device)
+            collector = RolloutCollector(args.workers, args.max_decisions, args.seed + start - 1,
+                                         sampler, args.history_events, opponents)
+            stack.callback(collector.close)
+            if world > 1:
+                exchange[0] = stack.enter_context(tempfile.TemporaryDirectory(prefix="ptcg-stage1-"))
         if world > 1:
-            stop_t = torch.tensor([int(stop)], dtype=torch.int64, device=device)
-            torch.distributed.broadcast(stop_t, src=0)
-            stop = bool(stop_t.item())
-            if stop:
-                break
-            payload = torch.load("/tmp/ptcg_handoff.pt", map_location="cpu", weights_only=False)
-        else:
-            payload = dict(samples=samples, fins=fins, log=dict(
-                games_done=len(fins),
-                p0_wr=round(sum(1 for f in fins if f["result"] == 0) / max(len(fins), 1), 3)))
-        if stop:
+            torch.distributed.broadcast_object_list(exchange, src=0)
+            handoff = Path(exchange[0]) / "rollout.bin"
+        for iteration in range(start, args.iters + 1):
+            if device.startswith("cuda"):
+                torch.cuda.reset_peak_memory_stats(device)
             if rank == 0:
-                print("no samples collected, abort")
-            break
-
-        samples = payload["samples"]
-        net.train()
-        stats = ppo_update(raw, net, opt, samples, device, rank=rank, world=world,
-                           epochs=args.epochs, minibatch=args.minibatch)
-        dt = time.time() - t0
-        if rank == 0:
-            rec = dict(iter=it, samples=len(samples), secs=round(dt, 1),
-                       sps=round(len(samples) / max(dt, 1e-9)),
-                       **payload["log"], **{k: round(v, 4) for k, v in stats.items() if k != "steps"})
-            print(json.dumps(rec))
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
-            if it % args.save_every == 0 or it == args.iters:
-                torch.save(dict(algorithm="ppo", model=raw.state_dict(), opt=opt.state_dict(),
-                                iter=it, args=vars(args)),
-                           run_dir / "ckpt_latest.pt")
-            if args.arena_every and it % args.arena_every == 0:
+                t0 = time.perf_counter()
                 raw.eval()
-                wr = quick_arena(raw, device, args.arena_games, args._deck)
-                raw.train()
-                print(json.dumps(dict(iter=it, arena_vs_random=round(wr, 3))))
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(dict(iter=it, arena_vs_random=round(wr, 3))) + "\n")
-                if wr > best_wr:
-                    best_wr = wr
-                    torch.save(dict(algorithm="ppo", model=raw.state_dict(), iter=it, wr=wr, args=vars(args)),
-                               run_dir / "ckpt_best.pt")
-        if world > 1:
-            torch.distributed.barrier()
-    if rank == 0 and collector is not None:
-        collector.close()
+                sampler.prepare(iteration)
+                samples, finishes, bootstrap = collector.collect(raw, device, args.samples_per_iter)
+                compute_gae(samples, {f["gid"]: f for f in finishes}, bootstrap, config)
+                all_decisions = len(samples)
+                samples = [sample for sample in samples if sample["on_policy"]]
+                rows = RolloutRows(samples)
+                rollout_secs = time.perf_counter() - t0
+                if world > 1:
+                    rows.write(handoff)
+            if world > 1:
+                torch.distributed.barrier()
+                if rank != 0:
+                    rows = RolloutRows(path=handoff)
+            t1 = time.perf_counter()
+            network.train()
+            try:
+                stats, per_deck = ppo_update(raw, network, optimizer, rows, device, rank=rank, world=world,
+                                             epochs=args.epochs, minibatch=args.minibatch, config=config,
+                                             seed=args.seed + iteration)
+            finally:
+                rows.close()
+            update_secs = time.perf_counter() - t1
+            lr = optimizer.param_groups[0]["lr"]
+            scheduler.step()
+            peak = torch.tensor(torch.cuda.max_memory_allocated(device) if device.startswith("cuda") else 0,
+                                device=device)
+            if world > 1:
+                torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+            if rank == 0:
+                probabilities = sampler.probabilities()
+                deck_stats, entropy, normalized_entropy, matchup_rates = training_metrics(samples, finishes, probabilities, per_deck)
+                sampler.update(entropy)
+                for deck, metrics in deck_stats.items():
+                    metrics["normalized_policy_entropy_ema"] = sampler.ema.get(deck)
+                record = dict(iter=iteration, training_games=len(finishes), training_decisions=len(samples),
+                              rollout_decisions_per_sec=all_decisions / rollout_secs,
+                              rollout_decisions=all_decisions,
+                              historical_opponent_games=sum(f.get("historical_opponent", False) for f in finishes),
+                              normalized_policy_entropy=normalized_entropy,
+                              sampling_probability=sum(p[0] for p in probabilities.values()) if probabilities else None,
+                              technical_failures=sum(f["reason"] not in ("terminal", "decision_limit") for f in finishes),
+                              update_samples_per_sec=len(samples) * args.epochs / update_secs,
+                              cuda_peak_allocated_bytes=peak.item() if device.startswith("cuda") else None,
+                              average_game_length=sum(f["decisions"] for f in finishes) / len(finishes) if finishes else None,
+                              stall_rate=sum(f["reason"] == "decision_limit" for f in finishes) / len(finishes) if finishes else None,
+                              lr=lr, **stats)
+                print(json.dumps(record), flush=True)
+                with (directory / "log.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(record) + "\n")
+                with (directory / "deck_metrics.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(dict(iter=iteration, decks=deck_stats, matchup_win_rates=matchup_rates),
+                                         separators=(",", ":")) + "\n")
+                policy = dict(format=CHECKPOINT_FORMAT, algorithm="ppo", model=raw.state_dict(), model_config=asdict(model_config),
+                              iter=iteration, history_events=args.history_events)
+                filename = f"iter_{iteration:08d}.pt"
+                opponent_due = opponents is not None and iteration % args.opponent_save_every == 0
+                save_due = iteration % args.save_every == 0 or iteration == args.iters
+                if save_due or opponent_due:
+                    archive = directory / "checkpoints"
+                    archive.mkdir(exist_ok=True)
+                    path = archive / filename
+                    _save(torch, path, policy)
+                    if opponent_due:
+                        opponents.add(path)
+                if save_due:
+                    _save(torch, checkpoint, dict(policy, optimizer=optimizer.state_dict(),
+                                                  scheduler=scheduler.state_dict(), args=vars(args), deck_ema=sampler.ema))
+                if panel is not None and (iteration % args.eval_every == 0 or iteration == args.iters):
+                    raw.eval()
+                    report = evaluate(EvaluationPolicy(raw, device, args.history_events), panel, evaluation_opponents,
+                                      log_path=directory / f"evaluation_{iteration:08d}_games.csv")
+                    with (directory / "evaluation.jsonl").open("a", encoding="utf-8") as log:
+                        log.write(json.dumps(dict(iter=iteration, **report)) + "\n")
+                del samples
+            del rows
+            if world > 1:
+                torch.distributed.barrier()
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--games", type=int, default=256)
-    ap.add_argument("--workers", type=int, default=16)
-    ap.add_argument("--samples-per-iter", type=int, default=16384)
-    ap.add_argument("--iters", type=int, default=100)
-    ap.add_argument("--epochs", type=int, default=2)
-    ap.add_argument("--minibatch", type=int, default=2048)
-    ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--deck-mode", type=str, default="pool", choices=["pool", "ladder", "sample", "random"])
-    ap.add_argument("--deck-source", action="append", default=[],
-                    help="additional deck JSON for a new run's pool (repeatable)")
-    ap.add_argument("--max-decisions", type=int, default=1000)
-    ap.add_argument("--save-every", type=int, default=20)
-    ap.add_argument("--arena-every", type=int, default=10)
-    ap.add_argument("--arena-games", type=int, default=40)
-    ap.add_argument("--run-dir", type=str, default="runs/stage1")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--no-resume", action="store_true",
-                    help="ignore existing ckpt_latest.pt and start from iter 1")
-    args = ap.parse_args()
+    from datetime import timedelta
 
-    args._deck = load_sample_deck()
+    import torch
 
+    from ptcg.ppo import PPOConfig
+    from ptcg.stage1_model import ModelConfig
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--torch-threads", type=int, default=2)
+    parser.add_argument("--samples-per-iter", type=int, default=131072)
+    parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--minibatch", type=int, default=2048)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--lr-schedule", choices=("constant", "linear"), default="constant")
+    parser.add_argument("--lr-decay-iters", type=int, default=10000)
+    for field in fields(PPOConfig):
+        kwargs = {"choices": ("gae", "discounted")} if field.name == "advantage" else {"type": float}
+        parser.add_argument("--" + field.name.replace("_", "-"), default=field.default, **kwargs)
+    for field in fields(ModelConfig):
+        parser.add_argument("--" + field.name.replace("_", "-"), type=int, default=field.default)
+    parser.add_argument("--history-events", type=int, default=128)
+    parser.add_argument("--init-legacy", help="explicit partial initialization from a legacy PPO checkpoint")
+    parser.add_argument("--self-play", choices=("sync", "historical"), default="sync")
+    parser.add_argument("--opponent-pool-size", type=int, default=24)
+    parser.add_argument("--opponent-save-every", type=int, default=10)
+    parser.add_argument("--opponent-gpu-cache", type=int, default=4)
+    parser.add_argument("--opponent-weights", type=float, nargs=3, default=[0.5, 0.3, 0.2],
+                        metavar=("LATEST", "RECENT", "OLDER"))
+    parser.add_argument("--eval-panel")
+    parser.add_argument("--eval-every", type=int, default=50)
+    parser.add_argument("--learner-sampling", choices=("uniform", "archetype", "matches", "entropy"), default="uniform")
+    parser.add_argument("--opponent-sampling", choices=("uniform", "archetype", "matches"), default="uniform")
+    parser.add_argument("--entropy-warmup", type=int, default=100)
+    parser.add_argument("--entropy-alpha", type=float, default=0.5)
+    parser.add_argument("--entropy-beta", type=float, default=1)
+    parser.add_argument("--entropy-eps", type=float, default=0.01)
+    parser.add_argument("--entropy-ema-decay", type=float, default=0.9)
+    parser.add_argument("--deck-mode", choices=("pool", "ladder", "sample", "random"), default="pool")
+    parser.add_argument("--deck-source", action="append", default=[])
+    parser.add_argument("--max-decisions", type=int, default=1000)
+    parser.add_argument("--save-every", type=int, default=10)
+    parser.add_argument("--run-dir", default="runs/stage1-ppo-v2")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    args = parser.parse_args()
+    for key in ("workers", "torch_threads", "samples_per_iter", "iters", "epochs", "minibatch",
+                "lr", "lr_decay_iters", "max_decisions", "save_every", "gradient_clip", "opponent_pool_size",
+                "opponent_gpu_cache", "opponent_save_every", "eval_every",
+                *(field.name for field in fields(ModelConfig))):
+        if getattr(args, key) <= 0 or not math.isfinite(getattr(args, key)):
+            parser.error(f"{key} must be positive")
+    if not (0 <= args.gamma <= 1 and 0 <= args.gae_lambda <= 1 and 0 < args.clip_epsilon < 1):
+        parser.error("gamma and GAE lambda must be in [0, 1], and clip epsilon in (0, 1)")
+    if args.seed < 0 or any(not 0 <= x < math.inf for x in (args.value_coef, args.entropy_coef, args.weight_decay)):
+        parser.error("seed, value/entropy coefficients and weight decay must be nonnegative")
+    if args.hidden_dim % args.attention_heads or args.history_events < 0:
+        parser.error("hidden dimension must be divisible by attention heads and history-events must be nonnegative")
+    if (args.opponent_pool_size > 32 or not all(math.isfinite(w) and w >= 0 for w in args.opponent_weights)
+            or not 0 < sum(args.opponent_weights) < math.inf):
+        parser.error("opponent pool may contain up to 32 checkpoints and requires nonnegative weights with positive sum")
+    if not (args.entropy_warmup >= 0 and 0 <= args.entropy_alpha < 1 and 0 <= args.entropy_ema_decay < 1
+            and math.isfinite(args.entropy_beta) and args.entropy_beta >= 0 and 0 < args.entropy_eps < math.inf):
+        parser.error("invalid entropy sampling configuration; alpha must leave a positive uniform floor")
+    if args.deck_mode == "random" and (args.learner_sampling != "uniform" or args.opponent_sampling != "uniform"):
+        parser.error("distribution weighting requires a fixed deck pool")
     world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
     if world > 1:
-        rank = int(os.environ.get("RANK", "0"))
-        import datetime
-        backend = os.environ.get("PTCG_BACKEND", "nccl")
-        torch.distributed.init_process_group(backend, timeout=datetime.timedelta(minutes=180))
+        if int(os.environ.get("LOCAL_WORLD_SIZE", str(world))) != world:
+            parser.error("Stage One rollout exchange requires single-node torchrun")
+        use_cuda = args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())
+        if use_cuda:
+            torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        torch.distributed.init_process_group("nccl" if use_cuda else "gloo", timeout=timedelta(minutes=60))
         try:
-            run(args, rank=rank, world=world)
+            run(args, rank, world)
         finally:
             torch.distributed.destroy_process_group()
     else:
-        run(args, rank=0, world=1)
+        run(args)
 
 
 if __name__ == "__main__":
     main()
-
-

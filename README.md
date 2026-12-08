@@ -48,35 +48,29 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## 训练命令
 
-Stage 1 从随机权重开始。双方共享策略价值网络，按各自可见信息运行多观测者 ISMCTS。模拟器根据可见牌和牌组池抽取隐藏牌。模型拟合搜索访问分布和真实对局赛果。默认前两轮使用均匀先验和终局模拟，后续启用策略先验和价值头。对局到达决策上限后记为超限，这些轨迹不提供训练标签。
+Stage 1 默认使用共享策略 PPO。训练双方按当前座位的可见观测行动，策略接收完整的己方构筑、公开场面和事件历史。可变数量多选按有序条件概率采样。终局使用胜负和奖励，决策上限使用后继状态价值。
 
 在 Linux 训练节点启动 Stage 1。
 
 ```bash
-RUN_DIR=/path/to/runs/stage1-ismcts-scratch bash launch_stage1.sh
+RUN_DIR=/path/to/runs/stage1-ppo-v2 bash launch_stage1.sh
 ```
 
-搜索预算由 `SIMULATIONS`、`SEARCH_DEPTH` 和 `ROLLOUT_DEPTH` 控制。CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。再次使用同一 `RUN_DIR` 会从 `ckpt_latest.pt` 恢复，在目录中创建 `STOP` 可在当前轮结束后暂停。`ARENA_OPPONENT` 可指定固定评测 checkpoint，评测双方交替座次。
+CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。再次使用同一 `RUN_DIR` 会从兼容的 `ckpt_latest.pt` 恢复。通过 `EVAL_PANEL` 指定固定评估对手，通过 `--self-play historical` 启用历史对手池。启动脚本会将额外参数传递给 PPO 训练模块。
 
 单机 CPU 冒烟可以直接运行训练模块。
 
 ```bash
-python -m ptcg.scripts.train_ismcts --device cpu --deck-mode sample \
-  --games 2 --workers 2 --simulations 2 --samples-per-iter 16 \
-  --epochs 1 --iters 2 --cold-start-iters 1 --run-dir runs/stage1-ismcts-smoke
+python -m ptcg.scripts.train --device cpu --deck-mode sample \
+  --workers 2 --samples-per-iter 24 --minibatch 8 --epochs 1 \
+  --iters 2 --run-dir runs/stage1-ppo-smoke
 ```
 
-Stage 1 的 PPO 和 ISMCTS 共用牌组加载和采样。默认 `pool` 模式合并历史牌表、仓库随附的天梯快照和 Stage 3 复赛牌表，按 60 张卡的 ID 和张数去重。双方分别均匀抽 archetype，再从该 archetype 均匀抽牌表。新训练可重复传入 `--deck-source` 添加天梯快照或 Stage 3 的 `search.json`，使用 ISMCTS 启动脚本时对应传入 `META_SNAPSHOT` 和 `STAGE3_DECKS`。两种训练都在首次运行时保存 `RUN_DIR/deck_pool.json`，续跑沿用各自的快照。
+默认 `pool` 模式合并历史牌表、仓库随附的天梯快照和 Stage 3 复赛牌表，按 60 张卡的 ID 和张数去重。PPO 默认均匀抽取构筑，支持独立配置学习侧和对手侧的抽样。新训练可重复传入 `--deck-source` 添加天梯快照或 Stage 3 的 `search.json`，使用启动脚本时也可传入 `META_SNAPSHOT` 和 `STAGE3_DECKS`。首次运行保存 `RUN_DIR/deck_pool.json`，续跑沿用快照。
 
-PPO 训练由独立模块运行，可使用单独的训练目录。
+正式配置、模型扩容、旧权重迁移、固定评估清单和各阶段验证见 [Stage One PPO 重构说明](docs/stage1-ppo-v2.md)。
 
-```bash
-python -m torch.distributed.run --standalone --nproc-per-node=8 -m ptcg.scripts.train \
-  --deck-mode pool --games 4096 --workers 88 --samples-per-iter 131072 \
-  --epochs 2 --minibatch 2048 --lr 1e-4 --iters 200000 --run-dir runs/stage1-ppo
-```
-
-ISMCTS checkpoint 中的 `model` 可作为后续 Stage 2 的初始化权重。
+原有 ISMCTS 实验仍可通过 `python -m ptcg.scripts.train_ismcts` 运行。其 checkpoint 中的 `model` 可作为 Stage 2 的初始化权重。
 
 Stage 2 每轮更新 `<run-dir>/policies/policy_00.csv` 等文件。每个编号对应训练中的一个 policy，即使两套牌组属于同一 archetype。CSV 包括赛果与 reward、平均 return、价值估计、PPO 指标和耗时。
 
