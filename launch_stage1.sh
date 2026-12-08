@@ -6,9 +6,8 @@ set -eo pipefail
 STAGE1_REPO_URL="${STAGE1_REPO_URL:-https://github.com/sxdl/ptcg-playground-agent.git}"
 STAGE1_REPO_BRANCH=main
 STAGE1_SOURCE_DIR="${STAGE1_SOURCE_DIR:-/workspace/ptcg-stage1-src}"
-STAGE1_CACHED_VENV="${STAGE1_CACHED_VENV:-/workspace/ptcg-playground-agent/.venv}"
 RUN_DIR="${RUN_DIR:-/workspace/ptcg-runs/stage1-launch-smoke}"
-PYTHON_VERSION=3.12
+TORCH_REQUIREMENT="torch==2.6.0+cu124"
 TORCH_INDEX_URL="https://download.pytorch.org/whl/cu124"
 
 NPROC="${NPROC:-8}"
@@ -81,20 +80,11 @@ export TORCH_NCCL_DEBUG_INFO_TEMP_FILE="$RUN_DIR/nccl_trace"
 
 
 cd -- "$REPO_DIR"
-if [[ -z "${STAGE1_VENV:-}" && -x "$STAGE1_CACHED_VENV/bin/python" ]]; then
-  STAGE1_VENV="$STAGE1_CACHED_VENV"
-fi
-STAGE1_VENV="${STAGE1_VENV:-$REPO_DIR/.venv}"
-stage1_python="$STAGE1_VENV/bin/python"
-if [[ ! -x "$stage1_python" ]]; then
-  uv venv --python "$PYTHON_VERSION" --allow-existing "$STAGE1_VENV"
-fi
-uv pip install --python "$stage1_python" numpy
-uv pip install --python "$stage1_python" torch --index-url "$TORCH_INDEX_URL"
-export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 # Pass --resume to restore a compatible PPO checkpoint in RUN_DIR.
-"$stage1_python" -m torch.distributed.run \
+uv run --no-project --python '>=3.10,<3.14' \
+  --with numpy --with "$TORCH_REQUIREMENT" --index "$TORCH_INDEX_URL" \
+  -m torch.distributed.run \
   --nnodes=1 --nproc-per-node="$NPROC" \
   --local-addr=127.0.0.1 \
   --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:$RDZV_PORT" \
