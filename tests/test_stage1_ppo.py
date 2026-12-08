@@ -1,5 +1,6 @@
 import math
 import unittest
+from itertools import permutations
 
 import numpy as np
 import torch
@@ -51,6 +52,29 @@ class SelectionTests(unittest.TestCase):
         joint, _ = selection_statistics(torch.zeros(32, 4), torch.ones(32, 3, dtype=torch.bool), actions,
                                         lengths, torch.zeros(32), torch.full((32,), 3))
         np.testing.assert_allclose(np.exp(joint.numpy() - [x[1] for x in results]), 1.0, atol=1e-12)
+
+    def test_all_ordered_actions_in_small_menus(self):
+        class OrderedDraw:
+            def __init__(self, choices):
+                self.choices = iter(choices)
+
+            def gumbel(self, size):
+                noise = np.zeros(size)
+                noise[next(self.choices)] = 100
+                return noise
+
+        scores = [2.0, 1.0, -2.0, 0.5]
+        for minimum, maximum in ((0, 0), (0, 3), (1, 1), (1, 3), (3, 3)):
+            mass = 0.0
+            for count in range(minimum, maximum + 1):
+                for order in permutations(range(3), count):
+                    path = [*order, 3] if count < maximum else order
+                    action, old, _, _ = sample_selection(scores, minimum, maximum, OrderedDraw(path))
+                    self.assertEqual(action, list(order))
+                    new, _ = self.evaluate(scores, action + [-1] * (4 - count), count, minimum, maximum)
+                    self.assertAlmostEqual(math.exp(new - old), 1.0)
+                    mass += math.exp(old)
+            self.assertAlmostEqual(mass, 1.0)
 
 
 class ReturnTests(unittest.TestCase):

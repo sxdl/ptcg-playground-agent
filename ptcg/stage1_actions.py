@@ -17,11 +17,14 @@ def sample_selection(scores, minimum, maximum, rng, deterministic=False):
     picks, joint, entropy_sum, entropy_steps = [], 0.0, 0.0, 0
     for step in range(maximum):
         available[n] = stop_score if step >= minimum else -np.inf
-        choice = int((available if deterministic else available + rng.gumbel(size=n + 1)).argmax())
-        legal = available[np.isfinite(available)]
+        # Center before adding Gumbels and taking log-sum-exp. A large common
+        # offset would otherwise erase both the noise and log-probability.
+        centered = available - available.max()
+        choice = int((centered if deterministic else centered + rng.gumbel(size=n + 1)).argmax())
+        legal = centered[np.isfinite(available)]
         normalizer = np.logaddexp.reduce(legal)
         log_probs = legal - normalizer
-        joint += available[choice] - normalizer
+        joint += centered[choice] - normalizer
         if len(legal) > 1:
             entropy_sum -= float(np.exp(log_probs) @ log_probs) / np.log(len(legal))
             entropy_steps += 1

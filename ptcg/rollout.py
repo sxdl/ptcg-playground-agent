@@ -9,6 +9,7 @@ import time
 import numpy as np
 
 from .stage1_encode import VisibleHistory, encode_decision
+from .stage1_metrics import TokenProfile
 
 
 def _worker(conn, max_decisions, history_events):
@@ -63,13 +64,14 @@ def _worker(conn, max_decisions, history_events):
 class RolloutCollector:
     WORKER_TIMEOUT = 120.0
 
-    def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None):
+    def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None, profile=False):
         self.ctx = mp.get_context("spawn")
         self.rng = random.Random(seed)
         self.action_rng = np.random.default_rng(seed)
         self.max_decisions, self.sampler = max_decisions, sampler
         self.history_events = history_events
         self.opponents = opponents
+        self.profile = profile
         self.next_gid = 0
         self.offset = 0
         self.slots = [self._spawn() for _ in range(n_workers)]
@@ -99,6 +101,9 @@ class RolloutCollector:
             self._stop(slot)
 
     def _exchange(self, commands):
+        if not commands:
+            return {}
+        started = time.perf_counter()
         pending = {self.slots[i]["conn"]: i for i in commands}
         responses = {}
         for conn, i in list(pending.items()):
@@ -121,6 +126,10 @@ class RolloutCollector:
                 except EOFError:
                     responses[i] = (None, None)
         responses.update({i: (None, None) for i in pending.values()})
+        self.diagnostics["worker_wait_seconds"] += time.perf_counter() - started
+        self.diagnostics["worker_commands"] += len(commands)
+        self.diagnostics["worker_exchange_failures"] += sum(request is None and finish is None
+                                                           for request, finish in responses.values())
         return responses
 
     def _start(self, indices):
@@ -145,6 +154,7 @@ class RolloutCollector:
                         self._stop(self.slots[i])
                         self.slots[i] = self._spawn()
                     else:
+                        self.diagnostics["deck_rejections"] += finish["reason"] == "deck_rejected"
                         print(f"[rollout] start failed: {finish}", flush=True)
             if not pending:
                 return
@@ -152,6 +162,8 @@ class RolloutCollector:
 
     def collect(self, net, device, target_samples):
         samples, finishes, tails = [], [], {}
+        self.diagnostics = dict(worker_wait_seconds=0.0, worker_commands=0, worker_exchange_failures=0, deck_rejections=0)
+        tokens = TokenProfile() if self.profile else None
         learned = 0
         failures = 0
         while learned < target_samples:
@@ -167,10 +179,14 @@ class RolloutCollector:
             inferences, on_policy = {}, set(groups.get(None, ()))
             for key, group in groups.items():
                 requests = [self.slots[i]["request"] for i in group]
+                if tokens is not None:
+                    tokens.observe(requests)
                 actor = net if key is None else self.opponents.get(key)
                 results = actor.infer(requests, device, self.action_rng)
                 if key is not None:
                     # GAE crosses opponent actions using the main critic's legal observation.
+                    if tokens is not None:
+                        tokens.observe(requests)
                     values = net.infer(requests, device, self.action_rng, values_only=True)
                     results = [(action, value, logp, ent, steps)
                                for (action, _, logp, ent, steps), value in zip(results, values)]
@@ -219,6 +235,10 @@ class RolloutCollector:
         # requests remain waiting for the next rollout version to act on them.
         active = {sample["gid"] for sample in samples}
         tails = {gid: request for gid, request in tails.items() if gid in active}
+        if tokens is not None and tails:
+            tokens.observe(list(tails.values()))
         values = net.infer(list(tails.values()), device, self.action_rng, values_only=True) if tails else []
         bootstrap = {gid: (request["seat"], value) for (gid, request), value in zip(tails.items(), values)}
+        if tokens is not None:
+            self.diagnostics["rollout_token_profile"] = tokens.summary()
         return samples, finishes, bootstrap

@@ -33,6 +33,15 @@ def freeze_panel(source, directory):
     if target.exists():
         return read_panel(target, frozen=True)
     panel = read_panel(source)
+    run = directory.parent.resolve()
+    archive = run / "checkpoints"
+    current_artifacts = [*archive.glob("iter_*.pt"), run / "ckpt_latest.pt"]
+    checkpoints = [Path(opponent["checkpoint"]) for opponent in panel["opponents"] if "checkpoint" in opponent]
+    sizes = {path.stat().st_size for path in checkpoints}
+    current_hashes = {fingerprint(path) for path in current_artifacts if path.is_file() and path.stat().st_size in sizes}
+    for path in checkpoints:
+        if path.is_relative_to(archive) or path == run / "ckpt_latest.pt" or fingerprint(path) in current_hashes:
+            raise ValueError(f"evaluation opponent is a checkpoint of the current training run: {path}")
     for index, opponent in enumerate(panel["opponents"]):
         if "checkpoint" in opponent:
             path = Path(opponent["checkpoint"])

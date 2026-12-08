@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .stage1_metrics import TokenProfile
+
 # Also used by the legacy league trainer.
 GAMMA, CLIP, VF_COEF, ENT_COEF = 0.999, 0.2, 0.5, 1e-4
 
@@ -59,7 +61,7 @@ def compute_gae(samples, finishes, bootstrap, config=PPOConfig()):
 
 
 def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
-               epochs=2, minibatch=2048, config=PPOConfig(), seed=0):
+               epochs=2, minibatch=2048, config=PPOConfig(), seed=0, profile=False):
     columns = samples.columns
     if not len(columns) or not np.isfinite(columns).all():
         raise FloatingPointError("PPO requires finite advantages, targets, values and rollout log probabilities")
@@ -68,7 +70,9 @@ def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
     targets_var = targets.var()
     explained = float(1 - (targets - old_values).var() / targets_var) if targets_var > 0 else None
     rng = np.random.default_rng(seed)
-    deck_totals = torch.zeros((len(samples.decks), 6), dtype=torch.float64, device=device)
+    deck_totals = torch.zeros((len(samples.decks), 7), dtype=torch.float64, device=device)
+    first_ratio_error = torch.zeros((), dtype=torch.float64, device=device)
+    tokens = TokenProfile() if profile else None
     steps = 0
     for _ in range(epochs):
         order = rng.permutation(len(samples))
@@ -79,7 +83,10 @@ def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
             actual = len(local)
             if not actual:
                 local = global_indices[:1]
-            batch = {key: value.to(device) for key, value in raw.collate([samples[i] for i in local]).items()}
+            selected = [samples[i] for i in local]
+            if tokens is not None:
+                tokens.observe(selected)
+            batch = {key: value.to(device) for key, value in raw.collate(selected).items()}
             scores, values = network(batch)
             logp, entropy = raw.statistics(scores, batch)
             delta = logp - torch.as_tensor(old_logp[local], device=device)
@@ -103,13 +110,24 @@ def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
             with torch.no_grad():
                 kl = delta.expm1() - delta
                 clipped_mask = (ratio - 1).abs() > config.clip_epsilon
-                metrics = torch.stack((policy, value_loss, entropy, kl, clipped_mask, grad.expand(len(local))), dim=1)
+                metrics = torch.stack((policy, value_loss, entropy, kl, clipped_mask, grad.expand(len(local)), ratio), dim=1)
                 indices = torch.as_tensor(samples.deck_indices[local[:actual]], dtype=torch.long, device=device)
                 deck_totals.index_add_(0, indices, metrics[:actual])
+                if steps == 0 and actual:
+                    first_ratio_error = (ratio[:actual] - 1).abs().max()
             steps += 1
     if world > 1:
         torch.distributed.all_reduce(deck_totals)
-    names = ("policy_loss", "value_loss", "entropy", "approximate_kl", "clip_fraction", "gradient_norm")
+        torch.distributed.all_reduce(first_ratio_error, op=torch.distributed.ReduceOp.MAX)
+    profile_stats = {}
+    if tokens is not None:
+        token_counts = torch.tensor([tokens.valid, tokens.allocated], device=device, dtype=torch.long)
+        if world > 1:
+            torch.distributed.all_reduce(token_counts)
+        valid, allocated = token_counts.tolist()
+        profile_stats = dict(update_valid_tokens=valid, update_allocated_tokens=allocated,
+                             update_padding_ratio=1 - valid / allocated)
+    names = ("policy_loss", "value_loss", "entropy", "approximate_kl", "clip_fraction", "gradient_norm", "ratio_mean")
     totals = deck_totals.cpu().numpy()
     counts = np.bincount(samples.deck_indices)
     errors = targets - old_values
@@ -121,4 +139,5 @@ def ppo_update(raw, network, optimizer, samples, device, *, rank=0, world=1,
         per_deck[str(name)] = dict(zip(names, (metrics / (len(group) * epochs)).tolist()),
                                    explained_variance=float(1 - errors[group].var() / variance) if variance > 0 else None)
     return dict(zip(names, (totals.sum(axis=0) / (len(samples) * epochs)).tolist()),
-                explained_variance=explained, steps=steps), per_deck
+                explained_variance=explained, steps=steps,
+                first_minibatch_ratio_max_abs_error=first_ratio_error.item(), **profile_stats), per_deck

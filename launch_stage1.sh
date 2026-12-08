@@ -44,12 +44,12 @@ uv venv --python 3.12 --allow-existing
 uv pip install numpy
 uv pip install torch --index-url https://download.pytorch.org/whl/cu124
 
-# A compatible PPO checkpoint in RUN_DIR is resumed automatically.
+# Pass --resume to restore a compatible PPO checkpoint in RUN_DIR.
 uv run --no-sync python -m torch.distributed.run \
   --nnodes=1 --nproc-per-node="$NPROC" \
   --local-addr=127.0.0.1 \
   --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:$RDZV_PORT" \
-  --max-restarts=10 \
+  --max-restarts=0 \
   -m ptcg.scripts.train \
   --deck-mode "${DECK_MODE:-pool}" \
   "${DECK_SOURCES[@]}" \

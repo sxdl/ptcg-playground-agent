@@ -49,7 +49,7 @@ class Event:
 def project_log(log, viewer, turn):
     kind = log["type"]
     owner = log.get("playerIndex")
-    source, destination = number(log, "fromArea"), number(log, "toArea")
+    source, destination = (number(log, "fromArea"), number(log, "toArea")) if kind in (6, 7) else (NONE, NONE)
     if kind in (4, 5):
         source, destination = DECK, HAND
     elif kind == 8:
@@ -66,10 +66,15 @@ def project_log(log, viewer, turn):
         source, destination = ((HAND, EVOLUTION) if kind == 12 else (EVOLUTION, HAND))
     elif kind in (0, 15):
         source = DECK if kind == 0 else ACTIVE
+    # Log is a union of event payloads. Read only fields defined for this
+    # event, including the reverse variants that reveal no card identity.
     fields = (5 if kind == 4 else 7 if kind == 6 else kind, owner, source, destination,
-              number(log, "value", 1), number(log, "attackId"),
-              log.get("hasBasicPokemon"), log.get("putDamageCounter"), log.get("isRecover"),
-              log.get("head"), log.get("result"), log.get("reason"))
+              number(log, "value", 1) if kind == 16 else 1, number(log, "attackId") if kind == 15 else 0,
+              log.get("hasBasicPokemon") if kind == 1 else None,
+              log.get("putDamageCounter") if kind == 16 else None,
+              log.get("isRecover") if 17 <= kind <= 21 else None,
+              log.get("head") if kind == 22 else None,
+              log.get("result") if kind == 23 else None, log.get("reason") if kind == 23 else None)
     ids = tuple(number(log, key) for key in CARD_FIELDS.get(kind, ()))
     public = kind not in (4, 5, 6, 7)
     if kind == 6:
@@ -255,7 +260,7 @@ def _option(option, cur, select, viewer):
     attached = _at(host.get("tools"), tool_index) or _at(host.get("energyCards"), energy_index)
     hidden = ((area in (HAND, DECK, LOOKING) and seat != viewer)
               or (area in (DECK, LOOKING, PRIZE) and source_card is None))
-    card_id = (number(option, "cardId") or cid(attached) or cid(source_card)) if not hidden else 0
+    card_id = (cid(attached) or cid(source_card) or (number(option, "cardId") if kind == 15 else 0)) if not hidden else 0
     feats = (kind / 32, number(option, "number") / 60, index / 60 if area != DECK and not hidden else 0,
              number(option, "count") / 60, target_index / 8, number(option, "attackId") / 2048,
              number(option, "specialConditionType", -1) / 8, tool_index / 60, energy_index / 60,

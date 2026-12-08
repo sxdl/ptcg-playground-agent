@@ -56,7 +56,7 @@ Stage 1 默认使用共享策略 PPO。训练双方按当前座位的可见观�
 RUN_DIR=/path/to/runs/stage1-ppo-v2 bash launch_stage1.sh
 ```
 
-CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。再次使用同一 `RUN_DIR` 会从兼容的 `ckpt_latest.pt` 恢复。通过 `EVAL_PANEL` 指定固定评估对手，通过 `--self-play historical` 启用历史对手池。启动脚本会将额外参数传递给 PPO 训练模块。
+CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。使用同一 `RUN_DIR` 时加 `--resume` 可从兼容的 `ckpt_latest.pt` 恢复。通过 `EVAL_PANEL` 指定固定评估对手，通过 `--self-play historical` 启用历史对手池。启动脚本会将额外参数传递给 PPO 训练模块。
 
 单机 CPU 冒烟可以直接运行训练模块。
 
@@ -68,7 +68,7 @@ python -m ptcg.scripts.train --device cpu --deck-mode sample \
 
 默认 `pool` 模式合并历史牌表、仓库随附的天梯快照和 Stage 3 复赛牌表，按 60 张卡的 ID 和张数去重。PPO 默认均匀抽取构筑，支持独立配置学习侧和对手侧的抽样。新训练可重复传入 `--deck-source` 添加天梯快照或 Stage 3 的 `search.json`，使用启动脚本时也可传入 `META_SNAPSHOT` 和 `STAGE3_DECKS`。首次运行保存 `RUN_DIR/deck_pool.json`，续跑沿用快照。
 
-正式配置、模型扩容、旧权重迁移、固定评估清单和各阶段验证见 [Stage One PPO 重构说明](docs/stage1-ppo-v2.md)。
+配置及训练设计见 [Stage One PPO 重构说明](docs/stage1-ppo-v2.md)。正式运行前的正确性结果、GPU 命令和开训条件见 [Stage One PPO 验收报告](docs/stage1-preflight.md)。
 
 原有 ISMCTS 实验仍可通过 `python -m ptcg.scripts.train_ismcts` 运行。其 checkpoint 中的 `model` 可作为 Stage 2 的初始化权重。
 

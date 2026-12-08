@@ -38,7 +38,7 @@
 修改 `ptcg/decks.py`、`ptcg/stage1_sampling.py`、`ptcg/stage1_metrics.py`、`ptcg/rollout.py`、`ptcg/scripts/train.py`、`tests/test_stage1_system.py`。
 
 - 默认双方分别均匀抽构筑。`archetype` 为先均匀抽家族再均匀抽家族内构筑，`matches` 用 `max(1, matches)` 作权重，重合构筑的计数取最大值。概率日志对应实际抽取分布，训练决策量由已采集的有效主策略动作计数。
-- `--learner-sampling entropy` 在 warm-up 结束后启用 `P(i) = (1−α)/N + α(H_i+ε)^β / Σ_j(H_j+ε)^β`。只统计至少两个合法选项的实际条件步骤。STOP 作为当步选项参与熵与归一化。新构筑的 EMA 从首个观测初始化，未观测构筑用 `H=1` 作采样先验。默认 α、β、ε 和 EMA decay 分别为 0.5、1、0.01、0.9。`α < 1` 保证保留均匀概率下限。`--opponent-sampling` 独立于自适应更新。
+- `--learner-sampling entropy` 在 warm-up 结束后启用 `P(i) = (1−α)/N + α(H_i+ε)^β / Σ_j(H_j+ε)^β`。只统计至少两个合法选项的实际条件步骤，STOP 作为当步选项参与熵与归一化。新构筑的 EMA 从首个观测初始化。正式训练前验收加了累计有效决策门槛，低样本构筑用已达到门槛的池均值，无可信样本时使用均匀概率。默认 α、β、ε 和 EMA decay 分别为 0.5、1、0.01、0.9。`α < 1` 保证保留均匀概率下限。`--opponent-sampling` 独立于自适应更新。
 - `deck_metrics.jsonl` 按构筑记录采样概率、完成局数、训练决策数、熵、价值损失、解释方差、approximate KL、clip fraction、梯度范数、局长和超限率。梯度范数是该构筑参与的更新步骤的全局裁剪前范数，按该构筑在各步里的样本数加权。日志与评估按稳定 Card ID 多重集哈希联结。EMA 和 deck pool 随训练恢复。兼容的续跑会重新开局，原生引擎状态与在途对局无法复原。
 - 单测核验了 STOP 归一化、单选项排除、EMA、均匀下限、按家族抽样及 `matches` 权重。两组 969 构筑 CPU 运行都经过 warm-up，生成了逐卡组概率与有效决策数。
 

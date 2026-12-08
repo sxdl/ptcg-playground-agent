@@ -61,10 +61,10 @@ class SystemTests(unittest.TestCase):
         decks = [dict(cards=[i] * 60, archetype=arch, matches=matches)
                  for i, arch, matches in ((1, "A", 9), (2, "A", 1), (3, "B", 0))]
         sampler = DeckSampler(decks, SamplingConfig(learner_sampling="entropy", opponent_sampling="archetype",
-                                                   entropy_warmup=2))
+                                                   entropy_warmup=2, entropy_min_decisions=1))
         keys = [deck["id"] for deck in sampler.pool]
-        sampler.update({keys[0]: (0, 2), keys[1]: (0.5, 1), keys[2]: (1, 1)})
-        sampler.update({keys[0]: (1, 1), keys[1]: (0, 0)})
+        sampler.update({keys[0]: (0, 2, 1), keys[1]: (0.5, 1, 1), keys[2]: (1, 1, 1)})
+        sampler.update({keys[0]: (1, 1, 1), keys[1]: (0, 0, 0)})
         self.assertAlmostEqual(sampler.ema[keys[0]], 0.1)
         self.assertAlmostEqual(sampler.ema[keys[1]], 0.5)
         sampler.prepare(2)

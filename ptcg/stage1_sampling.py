@@ -16,13 +16,17 @@ class SamplingConfig:
     entropy_beta: float = 1.0
     entropy_eps: float = 0.01
     entropy_ema_decay: float = 0.9
+    entropy_min_decisions: int = 32
 
 
 class DeckSampler:
-    def __init__(self, pool, config, random_decks=False, ema=None):
+    def __init__(self, pool, config, random_decks=False, ema=None, entropy_counts=None):
         self.config, self.random_decks = config, random_decks
         self.pool = [dict(deck, id=stage1_deck_id(deck["cards"])) for deck in pool]
+        if not self.pool or len({deck["id"] for deck in self.pool}) != len(self.pool):
+            raise ValueError("the Stage One sampling pool must contain unique deck builds")
         self.ema = {} if ema is None else dict(ema)
+        self.entropy_counts = Counter(entropy_counts or {})
         self.opponent = self._fixed(config.opponent_sampling)
         self.learner = self._fixed(config.learner_sampling)
 
@@ -40,7 +44,10 @@ class DeckSampler:
     def prepare(self, iteration):
         config = self.config
         if config.learner_sampling == "entropy" and iteration > config.entropy_warmup:
-            values = np.asarray([self.ema.get(deck["id"], 1.0) for deck in self.pool])
+            measured = {key: self.ema[key] for deck in self.pool if
+                        (key := deck["id"]) in self.ema and self.entropy_counts[key] >= config.entropy_min_decisions}
+            prior = sum(measured.values()) / len(measured) if measured else 1.0
+            values = np.asarray([measured.get(deck["id"], prior) for deck in self.pool])
             logits = np.log(values + config.entropy_eps)
             weights = np.exp(config.entropy_beta * (logits - logits.max()))
             self.learner = (1 - config.entropy_alpha) / len(values) + config.entropy_alpha * weights / weights.sum()
@@ -62,7 +69,8 @@ class DeckSampler:
 
     def update(self, entropy):
         decay = self.config.entropy_ema_decay
-        for deck, (total, steps) in entropy.items():
+        for deck, (total, steps, decisions) in entropy.items():
             if steps:
                 observed = total / steps
-                self.ema[deck] = float(decay * self.ema.get(deck, observed) + (1 - decay) * observed)
+                self.ema[deck] = min(1.0, max(0.0, float(decay * self.ema.get(deck, observed) + (1 - decay) * observed)))
+                self.entropy_counts[deck] += decisions

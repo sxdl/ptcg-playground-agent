@@ -43,7 +43,7 @@ def run(args, rank=0, world=1):
     from ptcg.stage1_opponents import HistoricalPool
     from ptcg.stage1_eval import EvaluationPolicy, evaluate, freeze_panel, load_opponents
     from ptcg.stage1_data import RolloutRows
-    from ptcg.stage1_metrics import training_metrics
+    from ptcg.stage1_metrics import sampling_summary, training_metrics
     from ptcg.stage1_sampling import DeckSampler, SamplingConfig
 
     device = args.device
@@ -68,12 +68,15 @@ def run(args, rank=0, world=1):
     checkpoint = directory / "ckpt_latest.pt"
     start = 1
     deck_ema = None
-    if checkpoint.exists():
+    entropy_counts = None
+    if args.resume:
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"resume requires {checkpoint}")
         ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
         if ck.get("format") != CHECKPOINT_FORMAT or ck.get("model_config") != asdict(model_config):
             raise ValueError(f"{checkpoint} uses an incompatible format. Use a new Stage One PPO directory.")
         changed = [k for k, v in ck["args"].items()
-                   if k not in {"iters", "workers", "device", "torch_threads", "save_every"}
+                   if k not in {"iters", "workers", "device", "torch_threads", "save_every", "init_legacy", "resume", "profile"}
                    and v != getattr(args, k)]
         if changed:
             raise ValueError(f"resume configuration changed: {', '.join(changed)}")
@@ -81,8 +84,11 @@ def run(args, rank=0, world=1):
         optimizer.load_state_dict(ck["optimizer"])
         scheduler.load_state_dict(ck["scheduler"])
         deck_ema = ck.get("deck_ema")
+        entropy_counts = ck.get("entropy_counts")
         start = ck["iter"] + 1
         del ck
+    elif checkpoint.exists():
+        raise FileExistsError(f"{checkpoint} already exists; pass --resume or choose a new --run-dir")
     elif args.init_legacy:
         legacy = torch.load(args.init_legacy, map_location="cpu", weights_only=True)
         report = raw.initialize_from_legacy(legacy.get("model", legacy))
@@ -100,7 +106,9 @@ def run(args, rank=0, world=1):
             if not pool or max(card for deck in pool for card in deck["cards"]) >= args.num_cards:
                 raise ValueError("deck pool is empty or has card IDs outside the configured vocabulary")
             sampling = SamplingConfig(**{field.name: getattr(args, field.name) for field in fields(SamplingConfig)})
-            sampler = DeckSampler(pool, sampling, random_decks=args.deck_mode == "random", ema=deck_ema)
+            sampler = DeckSampler(pool, sampling, random_decks=args.deck_mode == "random", ema=deck_ema,
+                                  entropy_counts=entropy_counts)
+            active_entropy = {}
             print(json.dumps(dict(parameters=sum(p.numel() for p in raw.parameters()), deck_count=len(pool),
                                   device=device, world=world)), flush=True)
             opponents = None
@@ -114,7 +122,7 @@ def run(args, rank=0, world=1):
                 panel = freeze_panel(args.eval_panel, directory / "evaluation_pool")
                 evaluation_opponents = load_opponents(panel, device)
             collector = RolloutCollector(args.workers, args.max_decisions, args.seed + start - 1,
-                                         sampler, args.history_events, opponents)
+                                         sampler, args.history_events, opponents, profile=args.profile)
             stack.callback(collector.close)
             if world > 1:
                 exchange[0] = stack.enter_context(tempfile.TemporaryDirectory(prefix="ptcg-stage1-"))
@@ -145,7 +153,7 @@ def run(args, rank=0, world=1):
             try:
                 stats, per_deck = ppo_update(raw, network, optimizer, rows, device, rank=rank, world=world,
                                              epochs=args.epochs, minibatch=args.minibatch, config=config,
-                                             seed=args.seed + iteration)
+                                             seed=args.seed + iteration, profile=args.profile)
             finally:
                 rows.close()
             update_secs = time.perf_counter() - t1
@@ -155,27 +163,45 @@ def run(args, rank=0, world=1):
                                 device=device)
             if world > 1:
                 torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+            memory = None
+            if args.profile and device.startswith("cuda"):
+                local_memory = torch.tensor([torch.cuda.memory_allocated(device), torch.cuda.memory_reserved(device),
+                                             torch.cuda.max_memory_allocated(device),
+                                             torch.cuda.max_memory_reserved(device)], dtype=torch.long, device=device)
+                memory_rows = [torch.empty_like(local_memory) for _ in range(world)]
+                if world > 1:
+                    torch.distributed.all_gather(memory_rows, local_memory)
+                else:
+                    memory_rows[0] = local_memory
+                memory = [dict(zip(("allocated_after_update", "reserved_after_update", "peak_allocated", "peak_reserved"), row.tolist()))
+                          for row in memory_rows]
             if rank == 0:
                 probabilities = sampler.probabilities()
-                deck_stats, entropy, normalized_entropy, matchup_rates = training_metrics(samples, finishes, probabilities, per_deck)
+                deck_stats, entropy, entropy_summary, matchup_rates = training_metrics(
+                    samples, finishes, probabilities, per_deck, active_entropy)
                 sampler.update(entropy)
                 for deck, metrics in deck_stats.items():
                     metrics["normalized_policy_entropy_ema"] = sampler.ema.get(deck)
+                    metrics["cumulative_entropy_decisions"] = sampler.entropy_counts[deck]
+                worker = collector.diagnostics
                 record = dict(iter=iteration, training_games=len(finishes), training_decisions=len(samples),
+                              completed_games=sum(f["terminated"] for f in finishes),
                               rollout_decisions_per_sec=all_decisions / rollout_secs,
                               rollout_decisions=all_decisions,
                               historical_opponent_games=sum(f.get("historical_opponent", False) for f in finishes),
-                              normalized_policy_entropy=normalized_entropy,
                               sampling_probability=sum(p[0] for p in probabilities.values()) if probabilities else None,
+                              sampling_probability_distribution=sampling_summary(probabilities),
                               technical_failures=sum(f["reason"] not in ("terminal", "decision_limit") for f in finishes),
+                              truncation_rate=sum(not f["terminated"] for f in finishes) / len(finishes) if finishes else None,
+                              worker_exception_rate=worker["worker_exchange_failures"] / worker["worker_commands"],
+                              rollout_seconds=rollout_secs, update_seconds=update_secs,
                               update_samples_per_sec=len(samples) * args.epochs / update_secs,
                               cuda_peak_allocated_bytes=peak.item() if device.startswith("cuda") else None,
+                              cuda_memory_by_rank=memory,
                               average_game_length=sum(f["decisions"] for f in finishes) / len(finishes) if finishes else None,
                               stall_rate=sum(f["reason"] == "decision_limit" for f in finishes) / len(finishes) if finishes else None,
-                              lr=lr, **stats)
-                print(json.dumps(record), flush=True)
-                with (directory / "log.jsonl").open("a", encoding="utf-8") as log:
-                    log.write(json.dumps(record) + "\n")
+                              historical_cache_entries=len(opponents.cache) if opponents else 0,
+                              lr=lr, **stats, **entropy_summary, **worker)
                 with (directory / "deck_metrics.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(dict(iter=iteration, decks=deck_stats, matchup_win_rates=matchup_rates),
                                          separators=(",", ":")) + "\n")
@@ -193,13 +219,19 @@ def run(args, rank=0, world=1):
                         opponents.add(path)
                 if save_due:
                     _save(torch, checkpoint, dict(policy, optimizer=optimizer.state_dict(),
-                                                  scheduler=scheduler.state_dict(), args=vars(args), deck_ema=sampler.ema))
+                                                  scheduler=scheduler.state_dict(), args=vars(args), deck_ema=sampler.ema,
+                                                  entropy_counts=dict(sampler.entropy_counts)))
                 if panel is not None and (iteration % args.eval_every == 0 or iteration == args.iters):
                     raw.eval()
                     report = evaluate(EvaluationPolicy(raw, device, args.history_events), panel, evaluation_opponents,
                                       log_path=directory / f"evaluation_{iteration:08d}_games.csv")
                     with (directory / "evaluation.jsonl").open("a", encoding="utf-8") as log:
                         log.write(json.dumps(dict(iter=iteration, **report)) + "\n")
+                record["iteration_seconds"] = time.perf_counter() - t0
+                record["end_to_end_decisions_per_sec"] = len(samples) / record["iteration_seconds"]
+                print(json.dumps(record), flush=True)
+                with (directory / "log.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(record) + "\n")
                 del samples
             del rows
             if world > 1:
@@ -231,7 +263,9 @@ def main():
     for field in fields(ModelConfig):
         parser.add_argument("--" + field.name.replace("_", "-"), type=int, default=field.default)
     parser.add_argument("--history-events", type=int, default=128)
-    parser.add_argument("--init-legacy", help="explicit partial initialization from a legacy PPO checkpoint")
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument("--init-legacy", help="explicit partial initialization from a legacy PPO checkpoint")
+    initialization.add_argument("--resume", action="store_true", help="explicitly restore model and optimizer from this run")
     parser.add_argument("--self-play", choices=("sync", "historical"), default="sync")
     parser.add_argument("--opponent-pool-size", type=int, default=24)
     parser.add_argument("--opponent-save-every", type=int, default=10)
@@ -247,6 +281,7 @@ def main():
     parser.add_argument("--entropy-beta", type=float, default=1)
     parser.add_argument("--entropy-eps", type=float, default=0.01)
     parser.add_argument("--entropy-ema-decay", type=float, default=0.9)
+    parser.add_argument("--entropy-min-decisions", type=int, default=32)
     parser.add_argument("--deck-mode", choices=("pool", "ladder", "sample", "random"), default="pool")
     parser.add_argument("--deck-source", action="append", default=[])
     parser.add_argument("--max-decisions", type=int, default=1000)
@@ -254,10 +289,11 @@ def main():
     parser.add_argument("--run-dir", default="runs/stage1-ppo-v2")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--profile", action="store_true", help="record token padding and sampled CUDA memory counters")
     args = parser.parse_args()
     for key in ("workers", "torch_threads", "samples_per_iter", "iters", "epochs", "minibatch",
                 "lr", "lr_decay_iters", "max_decisions", "save_every", "gradient_clip", "opponent_pool_size",
-                "opponent_gpu_cache", "opponent_save_every", "eval_every",
+                "opponent_gpu_cache", "opponent_save_every", "eval_every", "entropy_min_decisions",
                 *(field.name for field in fields(ModelConfig))):
         if getattr(args, key) <= 0 or not math.isfinite(getattr(args, key)):
             parser.error(f"{key} must be positive")
