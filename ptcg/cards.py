@@ -5,7 +5,7 @@ import csv
 from functools import lru_cache
 from pathlib import Path
 
-CSV_PATH = Path(__file__).resolve().parent / "card_table.csv"
+CSV_PATH = Path(__file__).resolve().parent / "data" / "card_table.csv"
 
 NUM_CARDS = 1600          # embedding size (ids start at 1; 0 reserved for padding)
 PAD_IDX = 0

@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ptcg.decks import load_sample_deck, load_stage1_training_pool
 from ptcg.encode import encode_decision
 from ptcg.model import PolicyValueNet
 from ptcg.ppo import compute_gae, compute_old_logp, ppo_update
@@ -70,23 +71,28 @@ def run(args, rank: int = 0, world: int = 1, group=None):
     faulthandler.enable(file=fh_file, all_threads=True)
     start_it = 1
     ck_path = run_dir / "ckpt_latest.pt"
-    if not args.no_resume and ck_path.exists():
+    if ck_path.exists():
         ck = torch.load(ck_path, map_location=device)
-        raw.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["opt"])
-        start_it = ck["iter"] + 1
-        if rank == 0:
-            print(f"resumed from {ck_path} at iter {start_it}")
+        if ck.get("algorithm", "ppo") != "ppo":
+            raise ValueError("this run directory contains a checkpoint from another trainer")
+        if (run_dir / "deck_pool.json").exists() and ck.get("args", {}).get("deck_mode", args.deck_mode) != args.deck_mode:
+            raise ValueError("resume requires the original deck mode")
+        if not args.no_resume:
+            raw.load_state_dict(ck["model"])
+            opt.load_state_dict(ck["opt"])
+            start_it = ck["iter"] + 1
+            if rank == 0:
+                print(f"resumed from {ck_path} at iter {start_it}")
     if rank == 0:
         print(f"device={device} world={world} params={sum(p.numel() for p in raw.parameters()):,}")
 
     log_path = run_dir / "log.jsonl"
     collector = None
     if rank == 0:
-        deck_pool = None
-        if args.deck_mode == "pool":
-            from ptcg.decks import load_deck_pool
-            deck_pool = load_deck_pool()
+        snapshot = run_dir / "deck_pool.json"
+        deck_pool = load_stage1_training_pool(args.deck_mode, [Path(p) for p in args.deck_source], snapshot=snapshot)
+        archetypes = len({deck["archetype"] for deck in deck_pool})
+        print(f"Stage 1 deck pool: {len(deck_pool)} decks, {archetypes} archetypes ({snapshot})", flush=True)
         collector = RolloutCollector(n_workers=args.workers,
                                      games_per_worker=args.games // args.workers,
                                      deck_mode=args.deck_mode,
@@ -148,7 +154,7 @@ def run(args, rank: int = 0, world: int = 1, group=None):
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             if it % args.save_every == 0 or it == args.iters:
-                torch.save(dict(model=raw.state_dict(), opt=opt.state_dict(),
+                torch.save(dict(algorithm="ppo", model=raw.state_dict(), opt=opt.state_dict(),
                                 iter=it, args=vars(args)),
                            run_dir / "ckpt_latest.pt")
             if args.arena_every and it % args.arena_every == 0:
@@ -160,7 +166,7 @@ def run(args, rank: int = 0, world: int = 1, group=None):
                     f.write(json.dumps(dict(iter=it, arena_vs_random=round(wr, 3))) + "\n")
                 if wr > best_wr:
                     best_wr = wr
-                    torch.save(dict(model=raw.state_dict(), iter=it, wr=wr, args=vars(args)),
+                    torch.save(dict(algorithm="ppo", model=raw.state_dict(), iter=it, wr=wr, args=vars(args)),
                                run_dir / "ckpt_best.pt")
         if world > 1:
             torch.distributed.barrier()
@@ -178,6 +184,8 @@ def main():
     ap.add_argument("--minibatch", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--deck-mode", type=str, default="pool", choices=["pool", "ladder", "sample", "random"])
+    ap.add_argument("--deck-source", action="append", default=[],
+                    help="additional deck JSON for a new run's pool (repeatable)")
     ap.add_argument("--max-decisions", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--arena-every", type=int, default=10)
@@ -188,7 +196,6 @@ def main():
                     help="ignore existing ckpt_latest.pt and start from iter 1")
     args = ap.parse_args()
 
-    from ptcg.decks import load_sample_deck
     args._deck = load_sample_deck()
 
     world = int(os.environ.get("WORLD_SIZE", "1"))

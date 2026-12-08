@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache
 import random
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .cards import card_table, basics_pool
 
 SAMPLE_DECK = Path(__file__).resolve().parents[1] / "decks" / "deck_sample.csv"
+STAGE1_DECK_ADDITIONS = Path(__file__).resolve().parent / "data" / "stage1_deck_additions.json"
 
 
 def load_sample_deck() -> list[int]:
@@ -41,17 +43,95 @@ def load_deck_pool() -> list[dict]:
     return json.loads(pool_path.read_text(encoding="utf-8"))
 
 
+def load_stage1_deck_pool(extra_sources: list[Path] | tuple[Path, ...] = (), *,
+                          snapshot: Path | None = None) -> list[dict]:
+    """Merge Stage 1 sources, or reuse the exact pool saved for an existing run."""
+    if snapshot is not None and snapshot.exists():
+        return json.loads(snapshot.read_text(encoding="utf-8"))
+
+    sources = (STAGE1_DECK_ADDITIONS, *extra_sources)
+    decks = list(load_deck_pool())
+    for source in sources:
+        data = json.loads(source.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            decks.extend(data)
+        elif "candidates" in data:
+            for deck_id, row in data["candidates"].items():
+                if any(key.startswith("full_meta_") for key in row):
+                    family = row["family"]
+                    if 345 in row["cards"]:
+                        family = family.replace("Dwebble", "Crustle")
+                    decks.append(dict(id=deck_id, archetype=family, cards=row["cards"]))
+        else:
+            decks.extend(data["decks"])
+
+    merged = {}
+    archetypes = {}
+    for deck in decks:
+        cards = deck["cards"]
+        archetype = deck["archetype"].strip()
+        if len(cards) != 60 or any(type(card) is not int or card <= 0 for card in cards) or not archetype:
+            raise ValueError(f"invalid Stage 1 deck: {deck.get('id', archetype)}")
+        key = tuple(sorted(cards))
+        if key in merged and merged[key]["archetype"] != "Unknown":
+            continue
+        archetype_key = tuple(sorted(part.strip().replace("’", "'").casefold()
+                                     for part in archetype.split("/")))
+        label = archetypes.setdefault(archetype_key, archetype)
+        merged[key] = {"archetype": label, "cards": cards}
+
+    pool = list(merged.values())
+    if snapshot is not None:
+        save_deck_snapshot(pool, snapshot)
+    return pool
+
+
+def save_deck_snapshot(pool, snapshot: Path):
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=snapshot.parent,
+                                prefix=snapshot.name, suffix=".tmp", delete=False) as file:
+            temporary_path = Path(file.name)
+            json.dump(pool, file, ensure_ascii=False)
+            file.write("\n")
+        temporary_path.replace(snapshot)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def load_stage1_training_pool(deck_mode: str, extra_sources=(), *, snapshot: Path | None = None) -> list[dict]:
+    """Resolve the same candidate pool for each Stage 1 trainer."""
+    if deck_mode not in ("sample", "ladder") or (snapshot is not None and snapshot.exists()):
+        return load_stage1_deck_pool(extra_sources, snapshot=snapshot)
+
+    pool = ([dict(archetype="Sample", cards=load_sample_deck())]
+            if deck_mode == "sample" else top_ladder_decks())
+    if snapshot is not None:
+        save_deck_snapshot(pool, snapshot)
+    return pool
+
+
 def sample_pool_pair(pool: list[dict], rng: random.Random) -> tuple[list[int], list[int]]:
-    """archetype-uniform, deck weighted by matches+1 within archetype. Two independent decks."""
+    """Independently draw a uniform archetype, then a uniform deck for each seat."""
     by_arch: dict[str, list[dict]] = defaultdict(list)
     for d in pool:
         by_arch[d["archetype"]].append(d)
+    archetypes = sorted(by_arch)
+
     def pick():
-        arch = rng.choice(sorted(by_arch))
-        decks = by_arch[arch]
-        weights = [d.get("matches", 0) + 1 for d in decks]
-        return rng.choices(decks, weights=weights)[0]["cards"]
+        return rng.choice(by_arch[rng.choice(archetypes)])["cards"]
+
     return pick(), pick()
+
+
+def sample_stage1_pair(pool: list[dict], rng: random.Random, deck_mode: str) -> tuple[list[int], list[int]]:
+    if deck_mode == "sample":
+        cards = pool[0]["cards"]
+        return cards, cards
+    if deck_mode == "random":
+        return generate_random_deck(rng), generate_random_deck(rng)
+    return sample_pool_pair(pool, rng)
 
 def top_ladder_decks(n: int = 30, max_per_arch: int = 2) -> list[dict]:
     """Meta-relevant subset: top ladder decks by usage, capped per archetype."""
