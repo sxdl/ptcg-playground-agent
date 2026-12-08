@@ -7,8 +7,6 @@ STAGE1_REPO_URL="${STAGE1_REPO_URL:-https://github.com/sxdl/ptcg-playground-agen
 STAGE1_REPO_BRANCH=main
 STAGE1_SOURCE_DIR="${STAGE1_SOURCE_DIR:-/workspace/ptcg-stage1-src}"
 RUN_DIR="${RUN_DIR:-/workspace/ptcg-runs/stage1-launch-smoke}"
-TORCH_REQUIREMENT="torch==2.6.0+cu124"
-TORCH_INDEX_URL="https://download.pytorch.org/whl/cu124"
 
 NPROC="${NPROC:-8}"
 WORKERS="${WORKERS:-4}"
@@ -30,6 +28,10 @@ is_stage1_checkout() {
   [[ -f "$1/pyproject.toml" && -f "$1/ptcg/scripts/train.py" && -f "$1/ptcg/stage1_model.py" ]]
 }
 
+has_uv_project() {
+  is_stage1_checkout "$1" && grep -q '^\[tool\.uv\.sources\]' "$1/pyproject.toml"
+}
+
 mkdir -p -- "$RUN_DIR"
 RUN_DIR="$(cd -- "$RUN_DIR" && pwd -P)"
 # Persist the platform setup and torchrun output together.
@@ -40,9 +42,9 @@ if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
   script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 fi
 if [[ -z "${REPO_DIR:-}" ]]; then
-  if [[ -n "$script_dir" ]] && is_stage1_checkout "$script_dir"; then
+  if [[ -n "$script_dir" ]] && has_uv_project "$script_dir"; then
     REPO_DIR="$script_dir"
-  elif is_stage1_checkout "$PWD"; then
+  elif has_uv_project "$PWD"; then
     REPO_DIR="$PWD"
   else
     REPO_DIR="$STAGE1_SOURCE_DIR"
@@ -51,9 +53,11 @@ fi
 if ! is_stage1_checkout "$REPO_DIR"; then
   mkdir -p -- "$(dirname -- "$REPO_DIR")"
   git clone --single-branch --branch "$STAGE1_REPO_BRANCH" -- "$STAGE1_REPO_URL" "$REPO_DIR"
+elif [[ "$REPO_DIR" == "$STAGE1_SOURCE_DIR" && -d "$REPO_DIR/.git" ]] && ! has_uv_project "$REPO_DIR"; then
+  git -C "$REPO_DIR" pull --ff-only origin "$STAGE1_REPO_BRANCH"
 fi
-if ! is_stage1_checkout "$REPO_DIR"; then
-  printf 'Stage One PPO source checkout missing from %s (expected pyproject.toml, ptcg/scripts/train.py and ptcg/stage1_model.py).\n' "$REPO_DIR" >&2
+if ! has_uv_project "$REPO_DIR"; then
+  printf 'Stage One PPO checkout with uv project dependencies is missing from %s.\n' "$REPO_DIR" >&2
   exit 1
 fi
 REPO_DIR="$(cd -- "$REPO_DIR" && pwd -P)"
@@ -82,9 +86,7 @@ export TORCH_NCCL_DEBUG_INFO_TEMP_FILE="$RUN_DIR/nccl_trace"
 cd -- "$REPO_DIR"
 
 # Pass --resume to restore a compatible PPO checkpoint in RUN_DIR.
-uv run --no-project --python '>=3.10,<3.14' \
-  --with numpy --with "$TORCH_REQUIREMENT" --index "$TORCH_INDEX_URL" \
-  -m torch.distributed.run \
+uv run -m torch.distributed.run \
   --nnodes=1 --nproc-per-node="$NPROC" \
   --local-addr=127.0.0.1 \
   --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:$RDZV_PORT" \

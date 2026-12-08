@@ -3,11 +3,19 @@ name = "ptcg-playground-agent"
 version = "0.1.0"
 description = "PTCG Playground agent: env harness, PPO self-play training, arena"
 requires-python = ">=3.10"
-dependencies = ["numpy"]
+dependencies = ["numpy", "torch>=2.4"]
 
 [project.optional-dependencies]
-torch = ["torch>=2.4"]
+torch = []
 plot = ["matplotlib>=3.6"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu124", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
 
 [tool.setuptools]
 packages = ["ptcg", "ptcg.envs", "ptcg.agents", "ptcg.scripts"]
