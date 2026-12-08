@@ -35,7 +35,8 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 - [x] 引擎封装 + 随机 agent + 对战统计
 - [x] 特征编码器（observation → tensor，v1 简化版）
 - [x] Transformer 策略+价值网络（PyTorch, d192/3层/1.13M 参数）
-- [x] PPO 自博弈训练循环（单卡已验证；torchrun 多卡 DDP 路径就绪）
+- [x] Stage 1 信息集 MCTS 自博弈与策略/价值训练
+- [x] PPO 训练入口与后续专精训练
 - [x] 本地 Arena（vs random 基线；checkpoint 挑战制 TODO）
 - [ ] 提交打包（main.py + deck.csv → tar.gz）
 
@@ -47,21 +48,35 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## 训练命令
 
-4060Ti 验证（冒烟）：
+Stage 1 从随机权重开始。双方共享策略价值网络，按各自可见信息运行多观测者 ISMCTS。模拟器根据可见牌和牌组池抽取隐藏牌。模型拟合搜索访问分布和真实对局赛果。默认前两轮使用均匀先验和终局模拟，后续启用策略先验和价值头。对局到达决策上限后记为超限，这些轨迹不提供训练标签。
+
+在 Linux 训练节点启动 Stage 1。
+
 ```bash
-cd ~/ptcg-playground-agent && uv run --no-sync python -m ptcg.scripts.train \
-  --games 32 --workers 8 --samples-per-iter 16384 --iters 6 \
-  --arena-every 3 --run-dir runs/smoke
+RUN_DIR=/path/to/runs/stage1-ismcts-scratch bash launch_stage1.sh
 ```
 
-正式 stage1（8×4090 服务器，torchrun）：
+搜索预算由 `SIMULATIONS`、`SEARCH_DEPTH` 和 `ROLLOUT_DEPTH` 控制。CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。再次使用同一 `RUN_DIR` 会从 `ckpt_latest.pt` 恢复，在目录中创建 `STOP` 可在当前轮结束后暂停。`ARENA_OPPONENT` 可指定固定评测 checkpoint，评测双方交替座次。
+
+单机 CPU 冒烟可以直接运行训练模块。
+
 ```bash
-cd ~/ptcg-playground-agent && ~/.local/bin/uv venv --python 3.12 && \
-  ~/.local/bin/uv pip install numpy torch --index-url https://download.pytorch.org/whl/cu124
-torchrun --nproc_per_node=8 -m ptcg.scripts.train \
-  --games 4096 --workers 128 --samples-per-iter 131072 \
-  --iters 100000 --arena-every 50 --save-every 50 --run-dir runs/stage1
+python -m ptcg.scripts.train_ismcts --device cpu --deck-mode sample \
+  --games 2 --workers 2 --simulations 2 --samples-per-iter 16 \
+  --epochs 1 --iters 2 --cold-start-iters 1 --run-dir runs/stage1-ismcts-smoke
 ```
+
+Stage 1 的 PPO 和 ISMCTS 共用牌组加载和采样。默认 `pool` 模式合并历史牌表、仓库随附的天梯快照和 Stage 3 复赛牌表，按 60 张卡的 ID 和张数去重。双方分别均匀抽 archetype，再从该 archetype 均匀抽牌表。新训练可重复传入 `--deck-source` 添加天梯快照或 Stage 3 的 `search.json`，使用 ISMCTS 启动脚本时对应传入 `META_SNAPSHOT` 和 `STAGE3_DECKS`。两种训练都在首次运行时保存 `RUN_DIR/deck_pool.json`，续跑沿用各自的快照。
+
+PPO 训练由独立模块运行，可使用单独的训练目录。
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=8 -m ptcg.scripts.train \
+  --deck-mode pool --games 4096 --workers 88 --samples-per-iter 131072 \
+  --epochs 2 --minibatch 2048 --lr 1e-4 --iters 200000 --run-dir runs/stage1-ppo
+```
+
+ISMCTS checkpoint 中的 `model` 可作为后续 Stage 2 的初始化权重。
 
 Stage 2 每轮更新 `<run-dir>/policies/policy_00.csv` 等文件。每个编号对应训练中的一个 policy，即使两套牌组属于同一 archetype。CSV 包括赛果与 reward、平均 return、价值估计、PPO 指标和耗时。
 

@@ -119,7 +119,7 @@ def encode_decision(obs: dict) -> dict[str, np.ndarray]:
         cid[T_STADIUM] = st.get("id", 0)
     # my hand (we always see our own hand from actor's perspective)
     hand = me.get("hand") or []
-    for j, c in enumerate(hand[: T_STATIC - T_MY_HAND]):
+    for j, c in enumerate(hand[: T_OPP_SUM - T_MY_HAND]):
         pos = T_MY_HAND + j
         feat[pos, 11] = 1.0  # role hand
         feat[pos, 12] = 1.0  # in-hand flag
