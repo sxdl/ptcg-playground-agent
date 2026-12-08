@@ -56,6 +56,8 @@ Stage 1 默认使用共享策略 PPO。训练双方按当前座位的可见观�
 RUN_DIR=/path/to/runs/stage1-ppo-v2 bash launch_stage1.sh
 ```
 
+在云平台的启动命令中使用 `main` 分支的完整 checkout。通过脚本文件启动时，源码路径默认取脚本所在的仓库目录。也可显式传入 `REPO_DIR`。若已有安装好依赖的虚拟环境，通过 `STAGE1_VENV=/path/to/.venv` 指定其绝对路径即可复用。
+
 CPU worker 各自运行一个对局引擎，模型更新由 `torchrun` 管理。使用同一 `RUN_DIR` 时加 `--resume` 可从兼容的 `ckpt_latest.pt` 恢复。通过 `EVAL_PANEL` 指定固定评估对手，通过 `--self-play historical` 启用历史对手池。启动脚本会将额外参数传递给 PPO 训练模块。
 
 单机 CPU 冒烟可以直接运行训练模块。
