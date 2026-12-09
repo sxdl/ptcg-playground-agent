@@ -164,7 +164,6 @@ class RolloutCollector:
         samples, finishes, tails = [], [], {}
         self.diagnostics = dict(worker_wait_seconds=0.0, worker_commands=0, worker_exchange_failures=0, deck_rejections=0)
         tokens = TokenProfile() if self.profile else None
-        infer_options = {"profile": tokens} if tokens is not None else {}
         learned = 0
         failures = 0
         while learned < target_samples:
@@ -180,11 +179,15 @@ class RolloutCollector:
             inferences, on_policy = {}, set(groups.get(None, ()))
             for key, group in groups.items():
                 requests = [self.slots[i]["request"] for i in group]
+                if tokens is not None:
+                    tokens.observe(requests)
                 actor = net if key is None else self.opponents.get(key)
-                results = actor.infer(requests, device, self.action_rng, **infer_options)
+                results = actor.infer(requests, device, self.action_rng)
                 if key is not None:
                     # GAE crosses opponent actions using the main critic's legal observation.
-                    values = net.infer(requests, device, self.action_rng, values_only=True, **infer_options)
+                    if tokens is not None:
+                        tokens.observe(requests)
+                    values = net.infer(requests, device, self.action_rng, values_only=True)
                     results = [(action, value, logp, ent, steps)
                                for (action, _, logp, ent, steps), value in zip(results, values)]
                 inferences.update(zip(group, results))
@@ -232,7 +235,9 @@ class RolloutCollector:
         # requests remain waiting for the next rollout version to act on them.
         active = {sample["gid"] for sample in samples}
         tails = {gid: request for gid, request in tails.items() if gid in active}
-        values = net.infer(list(tails.values()), device, self.action_rng, values_only=True, **infer_options) if tails else []
+        if tokens is not None and tails:
+            tokens.observe(list(tails.values()))
+        values = net.infer(list(tails.values()), device, self.action_rng, values_only=True) if tails else []
         bootstrap = {gid: (request["seat"], value) for (gid, request), value in zip(tails.items(), values)}
         if tokens is not None:
             self.diagnostics["rollout_token_profile"] = tokens.summary()

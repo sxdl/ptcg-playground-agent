@@ -12,23 +12,6 @@ from . import stage1_encode as E
 from .stage1_actions import sample_selection, selection_statistics
 
 CHECKPOINT_FORMAT = "stage1-ppo-v2"
-_INFERENCE_ATTENTION_CELLS_PER_HEAD = 8 * 1024 ** 2
-
-
-def _inference_batches(requests):
-    # The encoder pads state tokens and options separately before concatenating them.
-    start = max_state = max_options = 0
-    for index, request in enumerate(requests):
-        state, options = len(request["token_feat"]), len(request["opt_feat"])
-        next_state, next_options = max(max_state, state), max(max_options, options)
-        cells = (index - start + 1) * (next_state + next_options) ** 2
-        if index > start and cells > _INFERENCE_ATTENTION_CELLS_PER_HEAD:
-            yield requests[start:index]
-            start, max_state, max_options = index, state, options
-        else:
-            max_state, max_options = next_state, next_options
-    if start < len(requests):
-        yield requests[start:]
 
 
 @dataclass(frozen=True)
@@ -113,39 +96,19 @@ class StageOneNet(nn.Module):
                                     batch["min_count"], batch["max_count"])
 
     @torch.inference_mode()
-    def infer(self, requests, device, rng: np.random.Generator, deterministic=False, values_only=False, *, profile=None):
-        results = []
-        for chunk in _inference_batches(requests):
-            results.extend(self._infer_batch(chunk, device, rng, deterministic, values_only, profile))
-        return results
-
-    def _infer_batch(self, requests, device, rng, deterministic, values_only, profile):
-        try:
-            batch = {key: value.to(device) for key, value in self.collate(requests).items()}
-            scores, values = self(batch)
-        except torch.cuda.OutOfMemoryError:
-            if len(requests) == 1:
-                raise
-            batch = None
-        else:
-            if profile is not None:
-                profile.observe(requests)
-            values = values.cpu().tolist()
-            if values_only:
-                return values
-            decisions = []
-            for request, row, value in zip(requests, scores.cpu().numpy(), values):
-                n = int(request["n_opt"])
-                legal = np.concatenate((row[:n], row[-1:]))
-                action, logp, entropy, steps = sample_selection(
-                    legal, int(request["min_count"]), int(request["max_count"]), rng, deterministic)
-                decisions.append((action, value, logp, entropy, steps))
-            return decisions
-
-        # Release the failed forward's traceback before retrying either half.
-        middle = len(requests) // 2
-        return (self._infer_batch(requests[:middle], device, rng, deterministic, values_only, profile)
-                + self._infer_batch(requests[middle:], device, rng, deterministic, values_only, profile))
+    def infer(self, requests, device, rng: np.random.Generator, deterministic=False, values_only=False):
+        batch = {key: value.to(device) for key, value in self.collate(requests).items()}
+        scores, values = self(batch)
+        if values_only:
+            return values.cpu().tolist()
+        decisions = []
+        for request, row in zip(requests, scores.cpu().numpy()):
+            n = int(request["n_opt"])
+            legal = np.concatenate((row[:n], row[-1:]))
+            decisions.append(sample_selection(legal, int(request["min_count"]), int(request["max_count"]),
+                                              rng, deterministic))
+        return [(action, value, logp, entropy, steps)
+                for (action, logp, entropy, steps), value in zip(decisions, values.cpu().tolist())]
 
     def initialize_from_legacy(self, legacy):
         """Explicit warm start of shape-compatible components with stable semantics."""
