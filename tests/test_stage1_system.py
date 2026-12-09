@@ -10,7 +10,7 @@ import torch
 
 from ptcg.ppo import ppo_update
 from ptcg.stage1_actions import sample_selection
-from ptcg.stage1_data import RolloutRows
+from ptcg.stage1_data import RolloutRows, ShardedRolloutRows
 from ptcg.stage1_eval import evaluate
 from ptcg.stage1_opponents import HistoricalPool
 from ptcg.stage1_sampling import DeckSampler, SamplingConfig
@@ -41,14 +41,16 @@ def _update(rank, world, directory):
     raw = TinyPolicy()
     net = torch.nn.parallel.DistributedDataParallel(raw) if world > 1 else raw
     optimizer = torch.optim.AdamW(raw.parameters(), lr=0.01)
-    rows = RolloutRows(path=directory / "rows.bin")
+    shards = [RolloutRows(path=path) for path in sorted(directory.glob("shard-*.bin"))] if world > 1 else []
+    rows = ShardedRolloutRows(shards) if shards else RolloutRows(path=directory / "rows.bin")
     try:
-        metrics, _ = ppo_update(raw, net, optimizer, rows, "cpu", world=world, rank=rank, epochs=2,
-                                minibatch=3, seed=12)
+        metrics, per_deck = ppo_update(raw, net, optimizer, rows, "cpu", world=world, rank=rank, epochs=2,
+                                       minibatch=3, seed=12)
         if rank == 0:
-            torch.save((raw.weight.detach(), metrics), directory / f"result_{world}.pt")
+            torch.save((raw.weight.detach(), metrics, per_deck), directory / f"result_{world}.pt")
     finally:
-        rows.close()
+        for shard in shards or [rows]:
+            shard.close()
         if world > 1:
             torch.distributed.destroy_process_group()
 
@@ -119,6 +121,8 @@ class SystemTests(unittest.TestCase):
             samples = [dict(x=x, adv=x - 1, ret=x / 5, old_logp=-0.65, value=x / 10, deck_id=str(i % 2))
                        for i, x in enumerate((1., 2., -1., 0.5))]
             RolloutRows(samples).write(directory / "rows.bin")
+            for i, rows in enumerate((samples[:1], [], samples[1:])):
+                RolloutRows(rows).write(directory / f"shard-{i}.bin")
             _update(0, 1, directory)
             torch.multiprocessing.spawn(_update, args=(2, directory), nprocs=2)
             one = torch.load(directory / "result_1.pt", weights_only=True)
@@ -126,3 +130,7 @@ class SystemTests(unittest.TestCase):
             torch.testing.assert_close(one[0], two[0])
             for key in one[1]:
                 self.assertAlmostEqual(one[1][key], two[1][key], places=6)
+            self.assertEqual(one[2].keys(), two[2].keys())
+            for deck, metrics in one[2].items():
+                for key, value in metrics.items():
+                    self.assertAlmostEqual(value, two[2][deck][key], places=6)

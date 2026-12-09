@@ -14,7 +14,7 @@ uv run --directory "$(dirname -- "$0")" -m torch.distributed.run \
   --profile \
   --deck-mode pool \
   --self-play historical \
-  --workers 64 \
+  --workers 128 \
   --samples-per-iter 131072 \
   --iters 10000 \
   --epochs 2 \

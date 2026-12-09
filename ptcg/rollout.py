@@ -64,7 +64,8 @@ def _worker(conn, max_decisions, history_events):
 class RolloutCollector:
     WORKER_TIMEOUT = 120.0
 
-    def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None, profile=False):
+    def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None, profile=False,
+                 *, rank=0, world=1):
         self.ctx = mp.get_context("spawn")
         self.rng = random.Random(seed)
         self.action_rng = np.random.default_rng(seed)
@@ -72,7 +73,7 @@ class RolloutCollector:
         self.history_events = history_events
         self.opponents = opponents
         self.profile = profile
-        self.next_gid = 0
+        self.next_gid, self.gid_stride = rank, world
         self.offset = 0
         self.slots = [self._spawn() for _ in range(n_workers)]
 
@@ -142,7 +143,7 @@ class RolloutCollector:
                 pair = [self.sampler.draw(self.rng, learner == seat) for seat in range(2)]
                 self.slots[i].update(gid=self.next_gid, decisions=0, opponent=opponent, learner=learner,
                                      deck_ids=tuple(deck["id"] for deck in pair))
-                self.next_gid += 1
+                self.next_gid += self.gid_stride
                 commands[i] = ("start", tuple(deck["cards"] for deck in pair))
             pending = []
             for i, (request, finish) in self._exchange(commands).items():
@@ -239,6 +240,5 @@ class RolloutCollector:
             tokens.observe(list(tails.values()))
         values = net.infer(list(tails.values()), device, self.action_rng, values_only=True) if tails else []
         bootstrap = {gid: (request["seat"], value) for (gid, request), value in zip(tails.items(), values)}
-        if tokens is not None:
-            self.diagnostics["rollout_token_profile"] = tokens.summary()
+        self.token_profile = tokens
         return samples, finishes, bootstrap

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import tempfile
 import time
 
@@ -33,6 +34,11 @@ def _save(torch, path, payload):
     temporary.replace(path)
 
 
+def _rank_share(total, rank, participants):
+    share, remainder = divmod(total, participants)
+    return share + int(rank < remainder) if rank < participants else 0
+
+
 def run(args, rank=0, world=1):
     import torch
 
@@ -42,8 +48,8 @@ def run(args, rank=0, world=1):
     from ptcg.stage1_model import CHECKPOINT_FORMAT, ModelConfig, StageOneNet
     from ptcg.stage1_opponents import HistoricalPool
     from ptcg.stage1_eval import EvaluationPolicy, evaluate, freeze_panel, load_opponents
-    from ptcg.stage1_data import RolloutRows
-    from ptcg.stage1_metrics import sampling_summary, training_metrics
+    from ptcg.stage1_data import RolloutRows, ShardedRolloutRows
+    from ptcg.stage1_metrics import TokenProfile, sampling_summary, training_metrics
     from ptcg.stage1_sampling import DeckSampler, SamplingConfig
 
     device = args.device
@@ -97,65 +103,92 @@ def run(args, rank=0, world=1):
     if start > args.iters:
         return
 
+    participants = min(world, args.workers, args.samples_per_iter)
+    workers_by_rank = [_rank_share(args.workers, i, participants) for i in range(world)]
+    local_workers = workers_by_rank[rank]
+    local_budget = _rank_share(args.samples_per_iter, rank, participants)
+    distributed = torch.distributed if world > 1 else None
+    archive = directory / "checkpoints"
     with ExitStack() as stack:
         collector = None
-        exchange = [None]
+        pool = exchange = None
+        panel, evaluation_opponents = None, None
         if rank == 0:
             pool = load_stage1_training_pool(args.deck_mode, [Path(p) for p in args.deck_source],
                                              snapshot=directory / "deck_pool.json", include_metadata=True)
             if not pool or max(card for deck in pool for card in deck["cards"]) >= args.num_cards:
                 raise ValueError("deck pool is empty or has card IDs outside the configured vocabulary")
-            sampling = SamplingConfig(**{field.name: getattr(args, field.name) for field in fields(SamplingConfig)})
-            sampler = DeckSampler(pool, sampling, random_decks=args.deck_mode == "random", ema=deck_ema,
-                                  entropy_counts=entropy_counts)
-            active_entropy = {}
             print(json.dumps(dict(parameters=sum(p.numel() for p in raw.parameters()), deck_count=len(pool),
-                                  device=device, world=world)), flush=True)
-            opponents = None
-            if args.self_play == "historical":
-                opponents = HistoricalPool(directory / "checkpoints", args.opponent_pool_size,
-                                           args.opponent_weights, model_config, device,
-                                           cache_size=args.opponent_gpu_cache, through=start - 1,
-                                           interval=args.opponent_save_every)
-            panel, evaluation_opponents = None, None
+                                  device=device, world=world, workers_by_rank=workers_by_rank)), flush=True)
             if args.eval_panel:
                 panel = freeze_panel(args.eval_panel, directory / "evaluation_pool")
                 evaluation_opponents = load_opponents(panel, device)
-            collector = RolloutCollector(args.workers, args.max_decisions, args.seed + start - 1,
-                                         sampler, args.history_events, opponents, profile=args.profile)
+            if distributed:
+                exchange = stack.enter_context(tempfile.TemporaryDirectory(prefix="ptcg-stage1-"))
+        if distributed:
+            shared = [pool, exchange]
+            distributed.broadcast_object_list(shared, src=0)
+            pool, exchange = shared
+            handoffs = [Path(exchange) / f"rollout-{i}.bin" for i in range(world)]
+        sampling = SamplingConfig(**{field.name: getattr(args, field.name) for field in fields(SamplingConfig)})
+        sampler = DeckSampler(pool, sampling, random_decks=args.deck_mode == "random", ema=deck_ema,
+                              entropy_counts=entropy_counts)
+        active_entropy = {}
+        opponents = None
+        if local_workers:
+            if args.self_play == "historical":
+                opponents = HistoricalPool(archive, args.opponent_pool_size, args.opponent_weights, model_config,
+                                           device, cache_size=args.opponent_gpu_cache, through=start - 1,
+                                           interval=args.opponent_save_every)
+            seed = args.seed + (start - 1) * world + rank
+            collector = RolloutCollector(local_workers, args.max_decisions, seed, sampler, args.history_events,
+                                         opponents, profile=args.profile, rank=rank, world=world)
             stack.callback(collector.close)
-            if world > 1:
-                exchange[0] = stack.enter_context(tempfile.TemporaryDirectory(prefix="ptcg-stage1-"))
-        if world > 1:
-            torch.distributed.broadcast_object_list(exchange, src=0)
-            handoff = Path(exchange[0]) / "rollout.bin"
+        if distributed:
+            distributed.barrier()
         for iteration in range(start, args.iters + 1):
             if device.startswith("cuda"):
                 torch.cuda.reset_peak_memory_stats(device)
-            if rank == 0:
-                t0 = time.perf_counter()
+            t0 = time.perf_counter()
+            samples, finishes, all_decisions = [], [], 0
+            diagnostics, tokens = {}, None
+            sampler.prepare(iteration)
+            if collector is not None:
                 raw.eval()
-                sampler.prepare(iteration)
-                samples, finishes, bootstrap = collector.collect(raw, device, args.samples_per_iter)
+                samples, finishes, bootstrap = collector.collect(raw, device, local_budget)
                 compute_gae(samples, {f["gid"]: f for f in finishes}, bootstrap, config)
                 all_decisions = len(samples)
                 samples = [sample for sample in samples if sample["on_policy"]]
-                rows = RolloutRows(samples)
-                rollout_secs = time.perf_counter() - t0
-                if world > 1:
-                    rows.write(handoff)
-            if world > 1:
-                torch.distributed.barrier()
-                if rank != 0:
-                    rows = RolloutRows(path=handoff)
-            t1 = time.perf_counter()
-            network.train()
-            try:
+                diagnostics, tokens = collector.diagnostics, collector.token_profile
+            rollout = dict(workers=local_workers, training_decisions=len(samples), rollout_decisions=all_decisions,
+                           rollout_seconds=time.perf_counter() - t0,
+                           worker_wait_seconds=diagnostics.get("worker_wait_seconds", 0.0),
+                           historical_cache_entries=len(opponents.cache) if opponents else 0)
+            rows = RolloutRows(samples)
+            if distributed:
+                # Exchange encoded rows via local files, and only copy small fields for rank-zero logging.
+                metrics_fields = ("gid", "deck_id", "entropy_steps", "normalized_entropy_sum")
+                report = dict(samples=[{key: sample[key] for key in metrics_fields} for sample in samples],
+                              finishes=finishes, rollout=rollout, worker=diagnostics, tokens=tokens)
+                handoff = handoffs[rank]
+                rows.write(handoff)
+                handoff.with_suffix(".metrics").write_bytes(pickle.dumps(report, protocol=pickle.HIGHEST_PROTOCOL))
+                del rows, samples, report, finishes
+                distributed.barrier()
+            with ExitStack() as readers:
+                if distributed:
+                    shards = []
+                    for path in handoffs:
+                        shard = RolloutRows(path=path)
+                        readers.callback(shard.close)
+                        shards.append(shard)
+                    rows = ShardedRolloutRows(shards)
+                t1 = time.perf_counter()
+                network.train()
                 stats, per_deck = ppo_update(raw, network, optimizer, rows, device, rank=rank, world=world,
                                              epochs=args.epochs, minibatch=args.minibatch, config=config,
                                              seed=args.seed + iteration, profile=args.profile)
-            finally:
-                rows.close()
+            del rows
             update_secs = time.perf_counter() - t1
             lr = optimizer.param_groups[0]["lr"]
             scheduler.step()
@@ -175,7 +208,27 @@ def run(args, rank=0, world=1):
                     memory_rows[0] = local_memory
                 memory = [dict(zip(("allocated_after_update", "reserved_after_update", "peak_allocated", "peak_reserved"), row.tolist()))
                           for row in memory_rows]
+            opponent_due = args.self_play == "historical" and iteration % args.opponent_save_every == 0
+            path = archive / f"iter_{iteration:08d}.pt"
             if rank == 0:
+                if distributed:
+                    reports = [pickle.loads(handoff.with_suffix(".metrics").read_bytes()) for handoff in handoffs]
+                    samples = [sample for entry in reports for sample in entry["samples"]]
+                    finishes = [finish for entry in reports for finish in entry["finishes"]]
+                else:
+                    reports = [dict(rollout=rollout, worker=diagnostics, tokens=tokens)]
+                rollouts = [entry["rollout"] for entry in reports]
+                all_decisions = sum(entry["rollout_decisions"] for entry in rollouts)
+                rollout_secs = max(entry["rollout_seconds"] for entry in rollouts)
+                worker = {key: sum(entry["worker"].get(key, 0) for entry in reports)
+                          for key in ("worker_commands", "worker_exchange_failures", "deck_rejections")}
+                worker["worker_wait_seconds"] = max(entry["worker_wait_seconds"] for entry in rollouts)
+                if args.profile:
+                    combined = TokenProfile()
+                    for entry in reports:
+                        if entry["tokens"] is not None:
+                            combined.merge(entry["tokens"])
+                    worker["rollout_token_profile"] = combined.summary()
                 probabilities = sampler.probabilities()
                 deck_stats, entropy, entropy_summary, matchup_rates = training_metrics(
                     samples, finishes, probabilities, per_deck, active_entropy)
@@ -183,7 +236,6 @@ def run(args, rank=0, world=1):
                 for deck, metrics in deck_stats.items():
                     metrics["normalized_policy_entropy_ema"] = sampler.ema.get(deck)
                     metrics["cumulative_entropy_decisions"] = sampler.entropy_counts[deck]
-                worker = collector.diagnostics
                 record = dict(iter=iteration, training_games=len(finishes), training_decisions=len(samples),
                               completed_games=sum(f["terminated"] for f in finishes),
                               rollout_decisions_per_sec=all_decisions / rollout_secs,
@@ -194,29 +246,23 @@ def run(args, rank=0, world=1):
                               technical_failures=sum(f["reason"] not in ("terminal", "decision_limit") for f in finishes),
                               truncation_rate=sum(not f["terminated"] for f in finishes) / len(finishes) if finishes else None,
                               worker_exception_rate=worker["worker_exchange_failures"] / worker["worker_commands"],
-                              rollout_seconds=rollout_secs, update_seconds=update_secs,
+                              rollout_seconds=rollout_secs, rollout_by_rank=rollouts, update_seconds=update_secs,
                               update_samples_per_sec=len(samples) * args.epochs / update_secs,
                               cuda_peak_allocated_bytes=peak.item() if device.startswith("cuda") else None,
                               cuda_memory_by_rank=memory,
                               average_game_length=sum(f["decisions"] for f in finishes) / len(finishes) if finishes else None,
                               stall_rate=sum(f["reason"] == "decision_limit" for f in finishes) / len(finishes) if finishes else None,
-                              historical_cache_entries=len(opponents.cache) if opponents else 0,
+                              historical_cache_entries=max(entry["historical_cache_entries"] for entry in rollouts),
                               lr=lr, **stats, **entropy_summary, **worker)
                 with (directory / "deck_metrics.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(dict(iter=iteration, decks=deck_stats, matchup_win_rates=matchup_rates),
                                          separators=(",", ":")) + "\n")
                 policy = dict(format=CHECKPOINT_FORMAT, algorithm="ppo", model=raw.state_dict(), model_config=asdict(model_config),
                               iter=iteration, history_events=args.history_events)
-                filename = f"iter_{iteration:08d}.pt"
-                opponent_due = opponents is not None and iteration % args.opponent_save_every == 0
                 save_due = iteration % args.save_every == 0 or iteration == args.iters
                 if save_due or opponent_due:
-                    archive = directory / "checkpoints"
                     archive.mkdir(exist_ok=True)
-                    path = archive / filename
                     _save(torch, path, policy)
-                    if opponent_due:
-                        opponents.add(path)
                 if save_due:
                     _save(torch, checkpoint, dict(policy, optimizer=optimizer.state_dict(),
                                                   scheduler=scheduler.state_dict(), args=vars(args), deck_ema=sampler.ema,
@@ -232,10 +278,17 @@ def run(args, rank=0, world=1):
                 print(json.dumps(record), flush=True)
                 with (directory / "log.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(record) + "\n")
-                del samples
-            del rows
-            if world > 1:
-                torch.distributed.barrier()
+                del samples, finishes, reports
+            if distributed:
+                if args.learner_sampling == "entropy":
+                    entropy_update = [dict(entropy) if rank == 0 else None]
+                    distributed.broadcast_object_list(entropy_update, src=0)
+                    if rank != 0:
+                        sampler.update(entropy_update[0])
+                else:
+                    distributed.barrier()
+            if opponents is not None and opponent_due:
+                opponents.add(path)
 
 
 def main():
@@ -247,12 +300,13 @@ def main():
     from ptcg.stage1_model import ModelConfig
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=16, help="total CPU game workers across all ranks")
     parser.add_argument("--torch-threads", type=int, default=2)
-    parser.add_argument("--samples-per-iter", type=int, default=131072)
+    parser.add_argument("--samples-per-iter", type=int, default=131072,
+                        help="total on-policy decisions per iteration across all ranks")
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--minibatch", type=int, default=2048)
+    parser.add_argument("--minibatch", type=int, default=2048, help="global PPO minibatch size")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--lr-schedule", choices=("constant", "linear"), default="constant")

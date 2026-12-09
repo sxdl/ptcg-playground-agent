@@ -16,6 +16,11 @@ class TokenProfile:
         self.valid += sum(states) + sum(menus)
         self.allocated += len(samples) * (max(states) + max(menus))
 
+    def merge(self, other):
+        self.lengths.update(other.lengths)
+        self.valid += other.valid
+        self.allocated += other.allocated
+
     def summary(self):
         if not self.allocated:
             return {}
