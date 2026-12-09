@@ -40,6 +40,31 @@ class AcceptanceTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
+    def test_bootstrap_inference_splits_padded_batches_and_retries_cuda_oom(self):
+        net = StageOneNet()
+        requests = [dict(row=i, token_feat=range(state), opt_feat=range(options))
+                    for i, (state, options) in enumerate([(1300, 100), (1200, 100), (100, 1300), (100, 1200)])]
+        net.collate = Mock(side_effect=lambda rows: {"row": torch.tensor([row["row"] for row in rows])})
+        attempted = []
+
+        def forward(batch):
+            rows = batch["row"].tolist()
+            attempted.append(rows)
+            if len(rows) > 1:
+                raise torch.cuda.OutOfMemoryError("simulated CUDA allocation failure")
+            return None, batch["row"].float()
+
+        net.forward = Mock(side_effect=forward)
+        profile = Mock()
+        self.assertEqual(net.infer(requests, "cpu", np.random.default_rng(1), values_only=True, profile=profile),
+                         [0.0, 1.0, 2.0, 3.0])
+        self.assertEqual(attempted, [[0, 1], [0], [1], [2, 3], [2], [3]])
+        self.assertEqual([call.args[0] for call in profile.observe.call_args_list], [[row] for row in requests])
+
+        net.forward.side_effect = torch.cuda.OutOfMemoryError("single request exceeded memory")
+        with self.assertRaises(torch.cuda.OutOfMemoryError):
+            net.infer(requests[:1], "cpu", np.random.default_rng(1), values_only=True)
+
     def test_historical_timeline_with_two_windows_and_frozen_opponent(self):
         collector = RolloutCollector.__new__(RolloutCollector)
         collector.offset, collector.profile = 0, False
