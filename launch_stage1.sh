@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+export PATH="/opt/conda/bin:$HOME/.local/bin:$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+  python -m pip install uv || exit $?
+fi
+
 uv run --directory "$(dirname -- "$0")" -m torch.distributed.run \
   --nnodes=1 --nproc-per-node=8 \
   --local-addr=127.0.0.1 \
