@@ -12,8 +12,10 @@ from .stage1_encode import VisibleHistory, encode_decision
 from .stage1_metrics import TokenProfile
 
 
-def _worker(conn, max_decisions, history_events):
+def _worker(conn, max_decisions, history_events, per_seat_history=False, capture_replay=False):
     from .envs.cg_env import CGGame
+    if capture_replay:
+        from .stage1_eval import decision_record
 
     game = None
     try:
@@ -26,7 +28,8 @@ def _worker(conn, max_decisions, history_events):
                     game.close()
                 game = CGGame(*payload, max_decisions=max_decisions)
                 decks = payload
-                history = VisibleHistory(history_events)
+                histories = [VisibleHistory(history_events) for _ in range(2 if per_seat_history else 1)]
+                trace = []
                 try:
                     obs = game.reset()
                 except RuntimeError as exc:
@@ -34,15 +37,21 @@ def _worker(conn, max_decisions, history_events):
                     continue
                 result, decisions = -1, 0
             else:
+                if capture_replay:
+                    trace.append(decision_record(obs, payload))
                 try:
                     step = game.step(payload)
                 except (IndexError, ValueError) as exc:
-                    conn.send((None, dict(reason="engine_rejected_action", error=repr(exc))))
+                    finish = dict(reason="engine_rejected_action", error=repr(exc))
+                    if capture_replay:
+                        finish["replay"] = dict(decks=decks, decisions=trace)
+                    conn.send((None, finish))
                     continue
                 obs, result, decisions = step.obs, step.winner, step.decisions
             current = obs.get("current") or {}
             request = None
             if obs.get("select") is not None and result not in (0, 1, 2):
+                history = histories[int(current["yourIndex"])] if per_seat_history else histories[0]
                 history.observe(obs)
                 request = encode_decision(obs, decks[current["yourIndex"]], history)
                 request["seat"] = int(current["yourIndex"])
@@ -52,6 +61,8 @@ def _worker(conn, max_decisions, history_events):
             elif result == -2 or request is None:
                 finish = dict(terminated=False, result=None, decisions=decisions,
                               reason="decision_limit" if result == -2 else "no_successor")
+                if capture_replay:
+                    finish["replay"] = dict(decks=decks, decisions=trace)
             conn.send((request, finish))
     except EOFError:
         pass
@@ -65,12 +76,14 @@ class RolloutCollector:
     WORKER_TIMEOUT = 120.0
 
     def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None, profile=False,
-                 *, rank=0, world=1):
+                 *, rank=0, world=1, per_seat_history=False, capture_replay=False):
         self.ctx = mp.get_context("spawn")
         self.rng = random.Random(seed)
         self.action_rng = np.random.default_rng(seed)
         self.max_decisions, self.sampler = max_decisions, sampler
         self.history_events = history_events
+        self.per_seat_history = per_seat_history
+        self.capture_replay = capture_replay
         self.opponents = opponents
         self.profile = profile
         self.next_gid, self.gid_stride = rank, world
@@ -79,7 +92,8 @@ class RolloutCollector:
 
     def _spawn(self):
         parent, child = self.ctx.Pipe()
-        proc = self.ctx.Process(target=_worker, args=(child, self.max_decisions, self.history_events), daemon=True)
+        proc = self.ctx.Process(target=_worker, args=(child, self.max_decisions, self.history_events,
+                                                      self.per_seat_history, self.capture_replay), daemon=True)
         proc.start()
         child.close()
         return dict(conn=parent, proc=proc, request=None, decisions=0)
@@ -138,7 +152,8 @@ class RolloutCollector:
         for _ in range(30):
             commands = {}
             for i in pending:
-                opponent = self.opponents.choose(self.rng) if self.opponents is not None else None
+                opponent = (self.opponents.choose(getattr(self, "match_rng", self.rng))
+                            if self.opponents is not None else None)
                 learner = self.rng.randrange(2)
                 pair = [self.sampler.draw(self.rng, learner == seat) for seat in range(2)]
                 self.slots[i].update(gid=self.next_gid, decisions=0, opponent=opponent, learner=learner,
@@ -161,14 +176,22 @@ class RolloutCollector:
                 return
         raise RuntimeError("could not start legal Stage One games after 30 attempts")
 
-    def collect(self, net, device, target_samples):
+    def discard_games(self):
+        """Start fresh in every worker at the next window."""
+        for slot in self.slots:
+            slot["request"] = None
+
+    def collect(self, net, device, target_samples, *, interaction_budget=None, replay_sink=None):
         samples, finishes, tails = [], [], {}
         self.diagnostics = dict(worker_wait_seconds=0.0, worker_commands=0, worker_exchange_failures=0, deck_rejections=0)
         tokens = TokenProfile() if self.profile else None
         learned = 0
+        self.interactions = 0
         failures = 0
-        while learned < target_samples:
+        while learned < target_samples and (interaction_budget is None or self.interactions < interaction_budget):
             size = min(len(self.slots), target_samples - learned)
+            if interaction_budget is not None:
+                size = min(size, interaction_budget - self.interactions)
             indices = [(self.offset + j) % len(self.slots) for j in range(size)]
             self.offset = (self.offset + size) % len(self.slots)
             self._start([i for i in indices if self.slots[i]["request"] is None])
@@ -183,7 +206,8 @@ class RolloutCollector:
                 if tokens is not None:
                     tokens.observe(requests)
                 actor = net if key is None else self.opponents.get(key)
-                results = actor.infer(requests, device, self.action_rng)
+                rng = self.action_rng if key is None else getattr(self, "opponent_rng", self.action_rng)
+                results = actor.infer(requests, device, rng)
                 if key is not None:
                     # GAE crosses opponent actions using the main critic's legal observation.
                     if tokens is not None:
@@ -193,6 +217,7 @@ class RolloutCollector:
                                for (action, _, logp, ent, steps), value in zip(results, values)]
                 inferences.update(zip(group, results))
             responses = self._exchange({i: ("step", inferences[i][0]) for i in indices})
+            self.interactions += len(indices)
             for i in indices:
                 slot = self.slots[i]
                 gid = slot["gid"]
@@ -203,6 +228,11 @@ class RolloutCollector:
                 learner_decks = deck_ids if slot["opponent"] is None else (deck_ids[slot["learner"]],)
                 context = dict(gid=gid, historical_opponent=slot["opponent"] is not None, deck_ids=deck_ids,
                                learner_decks=learner_decks, learner=slot["learner"])
+                if interaction_budget is not None:
+                    context["opponent_id"] = slot["opponent"]
+                if replay_sink is not None and finish is not None and "replay" in finish:
+                    replay_sink(dict(finish.pop("replay"), **context, reason=finish["reason"],
+                                     error=finish.get("error")))
                 if finish is not None and finish["reason"] == "engine_rejected_action":
                     raise RuntimeError(f"engine rejected legal selection {action}: {finish['error']}")
                 if request is None and (finish is None or not finish["terminated"]):

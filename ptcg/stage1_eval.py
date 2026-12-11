@@ -132,7 +132,14 @@ class EvaluationPolicy:
         return self.model.infer([encoded], self.device, rng, deterministic)[0][0]
 
 
-def play(candidate, opponent, candidate_deck, opponent_deck, *, seat, first, seed, deterministic, max_decisions):
+def decision_record(obs, action):
+    return dict(seat=obs["current"]["yourIndex"], turn=obs["current"]["turn"],
+                observation={key: obs[key] for key in ("current", "select", "logs") if key in obs},
+                action=[int(i) for i in action])
+
+
+def play(candidate, opponent, candidate_deck, opponent_deck, *, seat, first, seed, deterministic, max_decisions,
+         replay_sink=None, per_seat_history=False):
     from .envs.cg_env import CGGame
 
     policies = (candidate, opponent) if seat == 0 else (opponent, candidate)
@@ -140,20 +147,40 @@ def play(candidate, opponent, candidate_deck, opponent_deck, *, seat, first, see
     histories = [VisibleHistory(policy.history_events) for policy in policies]
     seeds = np.random.SeedSequence(seed).spawn(2)
     rngs = [np.random.default_rng(seeds[int(i != seat)]) for i in range(2)]
+    trace = []
+
+    def emit(reason, result):
+        if replay_sink is not None:
+            replay_sink(dict(reason=reason, result=result, candidate_seat=seat, first=first, seed=seed,
+                             decks=decks, decisions=trace))
+
+    def step(game, obs, action):
+        if replay_sink is not None:
+            trace.append(decision_record(obs, action))
+        try:
+            return game.step(action)
+        except (IndexError, ValueError):
+            emit("engine_rejected_action", None)
+            raise
+
     with CGGame(*decks, max_decisions=max_decisions) as game:
         obs = game.reset()
         if obs["select"]["context"] != 41 or obs["current"]["yourIndex"] != 0:
             raise RuntimeError("unexpected engine opening choice; cannot balance first player")
-        outcome = game.step([first])
+        if per_seat_history:
+            histories[0].observe(obs)
+        outcome = step(game, obs, [first])
         if outcome.obs["current"]["firstPlayer"] != first:
             raise RuntimeError("engine did not honor requested first player")
         while not outcome.done:
             obs = outcome.obs
-            for history in histories:
-                history.observe(obs)
             actor = outcome.current_player
+            for history in ([histories[actor]] if per_seat_history else histories):
+                history.observe(obs)
             action = policies[actor].act(obs, decks[actor], histories[actor], rngs[actor], deterministic)
-            outcome = game.step(action)
+            outcome = step(game, obs, action)
+        if outcome.winner not in (0, 1, 2):
+            emit("decision_limit" if outcome.winner == -2 else "no_successor", outcome.winner)
         return dict(result=outcome.winner, decisions=outcome.decisions, candidate_seat=seat,
                     candidate_first=first == seat, seed=seed)
 

@@ -1,0 +1,111 @@
+"""Train and inspect Stage One League V2 on one node."""
+import argparse
+from contextlib import ExitStack, nullcontext
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+
+import torch
+
+from ptcg.stage1_league import run_writer, save_checkpoint
+from ptcg.stage1_league_config import LeagueConfig
+from ptcg.stage1_league_ddp import LeagueDDP
+from ptcg.stage1_league_train import LeagueTrainer
+
+
+def train_league(args, device, world):
+    config = LeagueConfig.read(args.config) if args.config else None
+    with ExitStack() as stack:
+        parallel = None
+        if world > 1:
+            if torch.device(device).type == "cuda":
+                local_rank = int(os.environ["LOCAL_RANK"])
+                torch.cuda.set_device(local_rank)
+                device = f"cuda:{local_rank}"
+            backend = "nccl" if torch.device(device).type == "cuda" else "gloo"
+            torch.distributed.init_process_group(backend, timeout=timedelta(minutes=60))
+            stack.callback(torch.distributed.destroy_process_group)
+            parallel = LeagueDDP(stack, device)
+
+            def prepare():
+                stack.enter_context(run_writer(args.run_dir))
+                if not args.resume:
+                    with LeagueTrainer(args.run_dir, device, config) as initial:
+                        initial.save()
+
+            parallel.on_root(prepare)
+        else:
+            stack.enter_context(run_writer(args.run_dir))
+        league = stack.enter_context(LeagueTrainer(args.run_dir, device, config,
+                                                   resume=args.resume or parallel is not None, parallel=parallel))
+        league.check_training_topology()
+        if not args.resume:
+            league.save()
+        for index in range(args.windows):
+            update = league.update()
+            if league.rank == 0:
+                print(json.dumps(update, allow_nan=False), flush=True)
+            schedule = league.config.report_every
+            due = (schedule and update["learner"] == league.main.id and update["ppo"] is not None
+                   and league.main.updates % schedule == 0)
+            if due or league.tick % args.save_every == 0 or index + 1 == args.windows:
+                league.save()
+            if due:
+                result = parallel.on_root(lambda: league.report()) if parallel else league.report()
+                if league.rank == 0:
+                    print(result, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    train = subparsers.add_parser("train")
+    train.add_argument("--config", type=Path)
+    train.add_argument("--resume", action="store_true")
+    train.add_argument("--windows", type=int, required=True, help="number of additional rollout windows")
+    train.add_argument("--save-every", type=int, default=10)
+    report = subparsers.add_parser("report")
+    report.add_argument("--games", type=int)
+    report.add_argument("--round-robin", action="store_true", help="evaluate all historical pairs on test decks")
+    export = subparsers.add_parser("export")
+    export.add_argument("--learner", help="learner ID (defaults to Main)")
+    export.add_argument("--output", required=True, type=Path)
+    for subparser in (train, report, export):
+        subparser.add_argument("--run-dir", required=True, type=Path)
+        subparser.add_argument("--device", default="auto")
+    args = parser.parse_args()
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    device = args.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if args.command != "train":
+        if world > 1:
+            parser.error("report and export run in one process")
+        lock = run_writer(args.run_dir) if args.command == "report" else nullcontext()
+        with lock, LeagueTrainer(args.run_dir, device, resume=True) as league:
+            if args.command == "report":
+                print(league.report(games=args.games, round_robin=args.round_robin))
+            else:
+                learner = next((item for item in league.learners if item.id == args.learner), None)
+                if args.learner is None:
+                    learner = league.main
+                if learner is None:
+                    parser.error(f"unknown learner {args.learner}")
+                if args.output.exists():
+                    parser.error(f"output already exists: {args.output}")
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                save_checkpoint(args.output, learner.payload())
+                print(args.output)
+        return
+    if args.windows < 1 or args.save_every < 1:
+        parser.error("--windows and --save-every must be positive")
+    if args.config is None and not args.resume:
+        parser.error("a new run requires --config")
+    if world > 1 and int(os.environ.get("LOCAL_WORLD_SIZE", str(world))) != world:
+        parser.error("league rollout exchange requires single-node torchrun")
+    train_league(args, device, world)
+
+
+if __name__ == "__main__":
+    main()

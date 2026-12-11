@@ -1,0 +1,21 @@
+{
+  "model": {"layers": 1, "hidden_dim": 32, "attention_heads": 4, "ffn_dim": 64, "card_embedding_dim": 8},
+  "seed": 17,
+  "deck_mode": "sample",
+  "history_events": 16,
+  "workers": 2,
+  "torch_threads": 1,
+  "interactions_per_update": 48,
+  "max_decisions": 24,
+  "minibatch": 16,
+  "epochs": 1,
+  "publish_every": 1,
+  "main_snapshot_every": 2,
+  "min_cycle": 1,
+  "max_cycle": 1,
+  "qualification_games": 8,
+  "rollout_replays": true,
+  "report_games": 8,
+  "test_decks": "stage1-league-test-decks.json",
+  "held_out": [{"id": "random", "builtin": "random"}]
+}

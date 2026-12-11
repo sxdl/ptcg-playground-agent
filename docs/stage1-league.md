@@ -1,0 +1,55 @@
+# Stage One V2 League Training
+
+## 运行
+
+从仓库根目录运行。Windows 上可将命令中的 `python` 替换为 `.venv\Scripts\python.exe`。
+
+```powershell
+python -m ptcg.scripts.train_stage1_league train --config configs/stage1-league-smoke.json --run-dir runs/league-smoke --device cpu --windows 10
+python -m ptcg.scripts.train_stage1_league train --resume --run-dir runs/league-smoke --device cpu --windows 2
+python -m ptcg.scripts.train_stage1_league report --run-dir runs/league-smoke --device cpu --games 8
+python -m unittest discover -s tests
+```
+
+正式配置见 [stage1-league.json](../configs/stage1-league.json)。Main 从 Iter 1010 初始化，Main Exploiter 从 Iter 250 初始化，League Exploiter A 从 Iter 100 初始化。League Exploiter B 默认随机初始化。初始化权重和 15 个历史对手均从原 Stage One 的默认目录 `runs/stage1/checkpoints/` 读取。配置中的相对路径均以配置文件所在目录为基准。
+
+仓库中的 [历史模型清单](../configs/stage1-league-history.json) 和 [Round Robin 计数](../configs/stage1-league-round-robin.json) 随代码部署。导入时验证清单中的文件 SHA-256，按实际胜、负、和局数初始化经验收益。手动扩展历史池可用 `historical` 条目，条目包含 `id`、`role`、`checkpoint` 和可选的 `sha256`。默认 held-out 为内置随机策略，可在 `held_out` 中配置其他独立权重。
+
+在原来的八卡训练服务器上使用新入口。可用 `LEAGUE_CONFIG`、`LEAGUE_RUN_DIR` 和 `LEAGUE_WINDOWS` 覆盖启动器的默认配置、输出目录和窗口数。
+
+```bash
+bash launch_stage1_league.sh
+bash launch_stage1_league.sh --resume
+python -m ptcg.scripts.train_stage1_league report --run-dir runs/stage1-league --device cuda --games 256
+python -m ptcg.scripts.train_stage1_league report --run-dir runs/stage1-league --device cuda --games 256 --round-robin
+```
+
+`--windows` 指本次额外运行的采样窗口数。一个窗口只推进一个 Learner，并按双方实际发出的引擎决策请求计入环境交互。窗口结束时用现有 GAE 逻辑对未完成的轨迹 bootstrap，下一窗口开启新局。默认调度预算为 40%、30%、15%、15%。角色独立记录 PPO Update 和 Exploiter Generation。一个窗口可以因可用训练样本为零而跳过 PPO。
+
+`league_latest.pt` 和 `policies/` 共同构成恢复点，迁移时需复制两者。恢复点保留四个模型和优化器、冻结快照索引、Payoff、卡组池、角色计数和每个 rank 的采样 RNG 流。滚动恢复点默认每十个窗口以及命令结束时保存。正式训练在同一节点运行八个 NCCL rank，每个窗口由八卡共同采样并同步更新一个 Learner。正式配置每个窗口共 131,072 次引擎决策，分给八个 rank，每 rank 16 个 CPU 环境 worker。rank 0 负责资格评估、入池、重置和持久化。恢复训练使用相同的 rank 数，报告和策略导出可用单进程读取。
+
+## 模型、配对和晋升
+
+- Main 在窗口开始时使用自身的最新权重构建冻结 Self-Play 对手。其余训练对手来自已发布版本或历史池。各 Learner 只有自己席位的动作和旧对数概率进入 PPO，现有 Critic 继续用于跨回合 GAE。
+- Main 默认按 35%、50%、15% 分配 Self-Play、Squared PFSP 和 Verification。Verification 使用低胜率的历史 Main Exploiter，以及相较已观测峰值出现回落的历史 Main，对应阈值可以配置。
+- Main Exploiter 平时匹配最新发布的 Main。累计有效证据达到配置下限且估计收益低于 20% 时，一半机会通过 Variance PFSP 选择历史 Main。League Exploiter 通过 Capped Linear PFSP 匹配所有历史模型。PFSP 默认保留平滑权重和未有效评估对手的额外探索概率。
+- Main 每 10 次自身更新发布、每 50 次自身更新入池。Exploiter 在周期达到 50 次更新后定期独立评估，达标或达到 200 次更新上限时入池。提前入池要求有足够多的有效结束对局，且独立评估的实际胜局比例严格超过 70%。League Exploiter 需通过历史池所有对手。Main Exploiter 入池后默认必定重置，League Exploiter 默认有 25% 概率重置。
+- `reset` 支持 `fixed_initial`、`recent_main`、`historical`、`random`、`hybrid`。Hybrid 权重由 `hybrid` 字段指定。每次入池开启新一代并终止旧代动态统计。重置会重建优化器，冻结快照以内容摘要存储。较早发布物保留在磁盘上以便审计。
+- Payoff 为同一对政策保存有效对局数、半衰期加权样本量、最近更新窗口和精确版本。PFSP 的收益以胜局计 1、和局计 0.5、负局计 0，未取得有效证据时用 0.5。晋升阈值使用实际胜率。
+
+## 评估和 Replay
+
+报告写入 `reports/window_*.json`。它包含固定历史测试集、held-out 对手、历史遗忘时间序列、平均和最低对手胜率、Main Exploiter 对 Main 的直接胜率、每个 Learner 的采样计数和环境交互占比。周期报告可用 `report_every` 启用。评估卡组配置和 held-out 对手只在报告中使用。仓库示例提供四份与默认训练池构筑哈希不同的合法近邻卡组。正式结果可配置来源独立、覆盖面更广的测试构筑。随机训练模式每局动态生成卡组，因此只能检查固定池的构筑交集。
+
+平衡评估每八局交换卡组归属、座位与先后手，并共享一组策略动作采样种子。报告包括胜率、含和局收益、有效局数、异常局数和按配对块计算的 95% Hoeffding 区间。有限样本下，对手估计会有较大波动。关键对局建议使用 256–512 局。原生引擎公开的 `BattleStart` 接口接受卡组，内部洗牌和发牌的 RNG 无法由本程序注入种子。卡组调度、动作 RNG 和 PPO 的随机流可以复现，真实引擎对局和后续训练权重无法承诺逐位一致。
+
+`imported_matrix` 可基于完整的导入样本计算 Nash 分布。`--round-robin` 在测试卡组上运行历史池全部成对比较，并在有效矩阵完整时求解。`max_empirical_advantage` 给出分布的经验最佳响应优势。该分布只描述所测策略与评估条件下的经验零和博弈。新的联赛池越大，完整 Round Robin 的耗时越高。原 Stage One Round Robin 仍通过 `ptcg.scripts.stage1_eval` 使用。
+
+报告的异常轨迹写入 `reports/anomalies_*.jsonl`。`rollout_replays: true` 还会导出采样过程中达到决策上限、缺少后继观察或被引擎拒绝的选择。人类对战可用终端逐步选择引擎菜单中的索引，输入 `flag NOTE` 可标记可疑策略操作。Replay 保存当时的可见观察与动作，供离线复查。
+
+```powershell
+python -m ptcg.scripts.train_stage1_league export --run-dir runs/stage1-league --output runs/stage1-league/main_policy.pt
+python -m ptcg.scripts.stage1_league_human --policy runs/stage1-league/main_policy.pt --human-deck decks/deck_sample.csv --policy-deck decks/deck_sample.csv --replay runs/stage1-league/human.json
+```
+
+现有 Stage One PPO 入口为 `ptcg.scripts.train`，Stage Two 入口为 `ptcg.scripts.train_league`。

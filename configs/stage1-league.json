@@ -1,0 +1,25 @@
+{
+  "learners": [
+    {"id": "main", "role": "main", "share": 0.4, "checkpoint": "../runs/stage1/checkpoints/iter_00001010.pt"},
+    {"id": "main_exploiter", "role": "main_exploiter", "share": 0.3, "checkpoint": "../runs/stage1/checkpoints/iter_00000250.pt", "reset": "fixed_initial"},
+    {"id": "league_exploiter_a", "role": "league_exploiter", "share": 0.15, "checkpoint": "../runs/stage1/checkpoints/iter_00000100.pt", "reset": "recent_main"},
+    {"id": "league_exploiter_b", "role": "league_exploiter", "share": 0.15, "reset": "hybrid", "hybrid": {"fixed_initial": 0.5, "random": 0.5}}
+  ],
+  "history_manifest": "stage1-league-history.json",
+  "history_directory": "../runs/stage1/checkpoints",
+  "round_robin": "stage1-league-round-robin.json",
+  "held_out": [
+    {"id": "random", "builtin": "random"}
+  ],
+  "test_decks": "stage1-league-test-decks.json",
+  "deck_mode": "pool",
+  "workers": 128,
+  "interactions_per_update": 131072,
+  "publish_every": 10,
+  "main_snapshot_every": 50,
+  "min_cycle": 50,
+  "max_cycle": 200,
+  "qualification_every": 25,
+  "qualification_games": 64,
+  "report_games": 256
+}
