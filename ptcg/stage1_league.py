@@ -76,6 +76,16 @@ def read_policy(path):
                 iter=data.get("iter", 0))
 
 
+def policy_digest(payload):
+    signature = json.dumps([payload["model_config"], payload["history_events"]], sort_keys=True)
+    digest = sha256(signature.encode("utf-8"))
+    for key, tensor in sorted(payload["model"].items()):
+        tensor = tensor.detach().cpu().contiguous()
+        digest.update(repr((key, tuple(tensor.shape), str(tensor.dtype))).encode("utf-8"))
+        digest.update(tensor.reshape(-1).view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
 class SnapshotStore:
     def __init__(self, directory, device, cache_size):
         self.directory = directory
@@ -88,13 +98,7 @@ class SnapshotStore:
         return self.directory / f"{version.digest}.pt"
 
     def register(self, payload, *, id, kind, role, learner="", generation=0, update=0):
-        signature = json.dumps([payload["model_config"], payload["history_events"]], sort_keys=True)
-        digest = sha256(signature.encode("utf-8"))
-        for key, tensor in sorted(payload["model"].items()):
-            tensor = tensor.detach().cpu().contiguous()
-            digest.update(repr((key, tuple(tensor.shape), str(tensor.dtype))).encode("utf-8"))
-            digest.update(tensor.reshape(-1).view(torch.uint8).numpy())
-        version = Version(id, kind, role, learner, generation, update, digest.hexdigest())
+        version = Version(id, kind, role, learner, generation, update, policy_digest(payload))
         path = self.path(version)
         if not path.exists():
             save_checkpoint(path, payload)

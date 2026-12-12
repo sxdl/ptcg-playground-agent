@@ -36,8 +36,9 @@
     "sha256": "92efc6e2f35af15d3a0d0a6465544348dfbac7b1b9c5dfc380e057e3af969dd8"
   },
   "460": {
-    "file": "ckpt_latest.pt",
-    "sha256": "9efb8a0eba862e252a1a87a421eb8f2cfa113e52288b0af1fd18eb86c8ee15ac"
+    "file": "iter_00000460.pt",
+    "sha256": "9efb8a0eba862e252a1a87a421eb8f2cfa113e52288b0af1fd18eb86c8ee15ac",
+    "policy_sha256": "395bd97255409a749c38b9289bfa49964ef00f3c1ac2ca2c8531e49b49a07353"
   },
   "510": {
     "file": "iter_00000510.pt",

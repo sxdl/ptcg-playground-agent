@@ -18,7 +18,7 @@ from .stage1_data import RolloutRows
 from .stage1_eval import EvaluationPolicy, _validate_decks, fingerprint
 from .stage1_league import (
     MAIN, MAIN_EXPLOITER, Payoff, SnapshotStore, Version, budget_choice, choose_opponent,
-    import_round_robin, read_policy, save_checkpoint, score,
+    import_round_robin, policy_digest, read_policy, save_checkpoint, score,
 )
 from .stage1_league_config import LeagueConfig
 from .stage1_league_eval import evaluate_pair, matrix_report
@@ -244,9 +244,13 @@ class LeagueTrainer:
             path = Path(row["checkpoint"])
             if not path.is_file():
                 raise FileNotFoundError(f"missing {kind} checkpoint {path}")
-            if row.get("sha256") and fingerprint(path) != row["sha256"]:
+            file_hash, policy_hash = row.get("sha256"), row.get("policy_sha256")
+            verified_file = bool(file_hash and fingerprint(path) == file_hash)
+            if file_hash and not verified_file and not policy_hash:
                 raise ValueError(f"checkpoint hash mismatch for {path}")
             data = read_policy(path)
+            if policy_hash and not verified_file and policy_digest(data) != policy_hash:
+                raise ValueError(f"checkpoint policy hash mismatch for {path}")
             if kind == "historical" and (data["history_events"] != self.history_events
                                        or data["model_config"]["num_cards"] < self.model_config.num_cards):
                 raise ValueError(f"historical encoder history and vocabulary are incompatible: {path}")

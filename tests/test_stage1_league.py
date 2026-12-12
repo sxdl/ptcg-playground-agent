@@ -25,7 +25,7 @@ from ptcg.stage1_encode import VisibleHistory, encode_decision
 from ptcg.stage1_eval import fingerprint
 from ptcg.stage1_league import (
     LEAGUE_EXPLOITER, MAIN, MAIN_EXPLOITER, Payoff, Version, budget_choice, choose_opponent,
-    import_round_robin, pfsp_probabilities, save_checkpoint,
+    import_round_robin, pfsp_probabilities, policy_digest, save_checkpoint,
 )
 from ptcg.stage1_league_config import DEFAULT_LEARNERS, LeagueConfig
 from ptcg.stage1_league_eval import evaluate_pair, matrix_report, summarize_pair
@@ -147,6 +147,14 @@ class MatchmakingTests(unittest.TestCase):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_production_history_manifest_uses_numbered_archives(self):
+        root = Path(__file__).resolve().parents[1]
+        cfg = LeagueConfig.read(root / "configs" / "stage1-league.json")
+        self.assertEqual(len(cfg.historical), 15)
+        for entry in cfg.historical:
+            self.assertEqual(Path(entry["checkpoint"]),
+                             root / "runs" / "stage1" / "checkpoints" / f"iter_{int(entry['id']):08d}.pt")
+
     def test_two_rank_native_training_synchronizes_models_and_resumes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -187,6 +195,11 @@ class TrainerTests(unittest.TestCase):
                     save_checkpoint(file, learner.payload())
                     if i < 3:
                         manifest[str(i)] = dict(file=file.name, sha256=fingerprint(file))
+                old_latest = root / "ckpt_latest.pt"
+                payload = source.main.payload()
+                save_checkpoint(old_latest, dict(payload, optimizer=source.main.optimizer.state_dict()))
+                self.assertNotEqual(fingerprint(old_latest), manifest["1"]["sha256"])
+                manifest["1"].update(sha256=fingerprint(old_latest), policy_sha256=policy_digest(payload))
             (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             games = [dict(a=1, b=2, result=0, candidate_seat=0) for _ in range(8)]
             (root / "games.jsonl").write_text(json.dumps(dict(block=0, games=games)), encoding="utf-8")
@@ -207,6 +220,9 @@ class TrainerTests(unittest.TestCase):
                 self.assertEqual(restored.estimate(restored.main, restored.history[1]), (10 / 12, True))
                 self.assertEqual(len(restored.policy(restored.held_out[0]).model.state_dict()),
                                  len(restored.main.net.state_dict()))
+            save_checkpoint(archive / "seed-1.pt", payload | {"history_events": payload["history_events"] + 1})
+            with self.assertRaisesRegex(ValueError, "checkpoint policy hash mismatch"):
+                LeagueTrainer(root / "mismatch", "cpu", cfg)
 
     def test_native_rollout_and_different_learner_gradients(self):
         with tempfile.TemporaryDirectory() as directory, LeagueTrainer(directory, "cpu", config()) as league:

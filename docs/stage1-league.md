@@ -13,7 +13,7 @@ python -m unittest discover -s tests
 
 正式配置见 [stage1-league.json](../configs/stage1-league.json)。Main 从 Iter 1010 初始化，Main Exploiter 从 Iter 250 初始化，League Exploiter A 从 Iter 100 初始化。League Exploiter B 默认随机初始化。初始化权重和 15 个历史对手均从原 Stage One 的默认目录 `runs/stage1/checkpoints/` 读取。配置中的相对路径均以配置文件所在目录为基准。
 
-仓库中的 [历史模型清单](../configs/stage1-league-history.json) 和 [Round Robin 计数](../configs/stage1-league-round-robin.json) 随代码部署。导入时验证清单中的文件 SHA-256，按实际胜、负、和局数初始化经验收益。手动扩展历史池可用 `historical` 条目，条目包含 `id`、`role`、`checkpoint` 和可选的 `sha256`。默认 held-out 为内置随机策略，可在 `held_out` 中配置其他独立权重。
+仓库中的 [历史模型清单](../configs/stage1-league-history.json) 和 [Round Robin 计数](../configs/stage1-league-round-robin.json) 随代码部署。导入时核对文件 SHA-256，按实际胜、负、和局数初始化经验收益。Iter 460 使用 `checkpoints/iter_00000460.pt`，并允许通过策略摘要验证与当时用于评估的滚动检查点具有相同的权重、模型和历史配置。手动扩展历史池可用 `historical` 条目，条目包含 `id`、`role`、`checkpoint` 和可选的 `sha256` 或 `policy_sha256`。默认 held-out 为内置随机策略，可在 `held_out` 中配置其他独立权重。
 
 在原来的八卡训练服务器上使用新入口。可用 `LEAGUE_CONFIG`、`LEAGUE_RUN_DIR` 和 `LEAGUE_WINDOWS` 覆盖启动器的默认配置、输出目录和窗口数。
 

@@ -154,8 +154,12 @@ class LeagueConfig:
                 path = Path(resolve(raw.pop("history_manifest")))
                 manifest = json.loads(path.read_text(encoding="utf-8"))
                 directory = Path(resolve(raw.pop("history_directory", None)) or path.parent / "checkpoints")
+                checksums = ("sha256", "policy_sha256")
+                if any(not any(item.get(field) for field in checksums) for item in manifest.values()):
+                    raise ValueError(f"each entry in {path} requires a checkpoint or policy checksum")
                 raw["historical"] = [*raw.get("historical", []), *(
-                    dict(id=str(key), checkpoint=str(directory / item["file"]), role=MAIN, sha256=item["sha256"])
+                    dict(id=str(key), checkpoint=str(directory / item["file"]), role=MAIN,
+                         **{field: item[field] for field in checksums if field in item})
                     for key, item in manifest.items())]
             for field_name in ("learners", "historical", "held_out"):
                 for row in raw.get(field_name, ()):
