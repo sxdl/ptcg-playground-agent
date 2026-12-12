@@ -12,6 +12,12 @@ from .stage1_encode import VisibleHistory, encode_decision
 from .stage1_metrics import TokenProfile
 
 
+def _attention_cells(requests):
+    tokens = max(len(request["token_feat"]) for request in requests)
+    options = max(len(request["opt_feat"]) for request in requests)
+    return len(requests) * (tokens + options) ** 2
+
+
 def _worker(conn, max_decisions, history_events, per_seat_history=False, capture_replay=False):
     from .envs.cg_env import CGGame
     if capture_replay:
@@ -181,7 +187,8 @@ class RolloutCollector:
         for slot in self.slots:
             slot["request"] = None
 
-    def collect(self, net, device, target_samples, *, interaction_budget=None, replay_sink=None):
+    def collect(self, net, device, target_samples, *, interaction_budget=None, replay_sink=None,
+                batch_opponent_values=False):
         samples, finishes, tails = [], [], {}
         self.diagnostics = dict(worker_wait_seconds=0.0, worker_commands=0, worker_exchange_failures=0, deck_rejections=0)
         tokens = TokenProfile() if self.profile else None
@@ -201,6 +208,19 @@ class RolloutCollector:
                 key = slot["opponent"] if slot["learner"] != slot["request"]["seat"] else None
                 groups.setdefault(key, []).append(i)
             inferences, on_policy = {}, set(groups.get(None, ()))
+            opponent_values = {}
+            if batch_opponent_values and len(groups) - (None in groups) > 1:
+                opponent_indices = [i for i in indices if i not in on_policy]
+                requests = [self.slots[i]["request"] for i in opponent_indices]
+                separate_cells = sum(_attention_cells([self.slots[i]["request"] for i in group])
+                                     for key, group in groups.items() if key is not None)
+                # Attention runs over padded tokens and options. Keep the
+                # smaller batches when merging would add substantial padding.
+                if _attention_cells(requests) <= 1.1 * separate_cells:
+                    if tokens is not None:
+                        tokens.observe(requests)
+                    values = net.infer(requests, device, self.action_rng, values_only=True)
+                    opponent_values = dict(zip(opponent_indices, values))
             for key, group in groups.items():
                 requests = [self.slots[i]["request"] for i in group]
                 if tokens is not None:
@@ -210,9 +230,12 @@ class RolloutCollector:
                 results = actor.infer(requests, device, rng)
                 if key is not None:
                     # GAE crosses opponent actions using the main critic's legal observation.
-                    if tokens is not None:
-                        tokens.observe(requests)
-                    values = net.infer(requests, device, self.action_rng, values_only=True)
+                    if opponent_values:
+                        values = [opponent_values[i] for i in group]
+                    else:
+                        if tokens is not None:
+                            tokens.observe(requests)
+                        values = net.infer(requests, device, self.action_rng, values_only=True)
                     results = [(action, value, logp, ent, steps)
                                for (action, _, logp, ent, steps), value in zip(results, values)]
                 inferences.update(zip(group, results))

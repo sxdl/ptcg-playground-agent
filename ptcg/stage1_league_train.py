@@ -369,7 +369,7 @@ class LeagueTrainer:
 
         samples, finishes, bootstrap = collector.collect(
             learner.net, self.device, self.budget, interaction_budget=self.budget,
-            replay_sink=replay_sink if config.rollout_replays else None)
+            replay_sink=replay_sink if config.rollout_replays else None, batch_opponent_values=True)
         collector.discard_games()
         collector.opponents = None
         learner.next_gid, learner.offset = collector.next_gid, collector.offset

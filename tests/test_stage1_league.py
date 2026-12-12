@@ -16,7 +16,7 @@ import torch
 
 from ptcg.decks import load_sample_deck, load_stage1_training_pool
 from ptcg.ppo import ppo_update
-from ptcg.rollout import _worker
+from ptcg.rollout import RolloutCollector, _worker
 from ptcg.scripts.stage1_ddp_check import _samples
 from ptcg.scripts.stage1_league_human import play_human
 from ptcg.scripts.train_stage1_league import train_league
@@ -48,11 +48,12 @@ def config(**overrides):
 
 def ddp_league_worker(rank, directory):
     args = SimpleNamespace(config=directory / "config.json", resume=False,
-                           run_dir=directory / "run", windows=5, save_every=2)
+                           run_dir=directory / "run", windows=5, save_every=2, opponent_cache_size=None)
     init_group = torch.distributed.init_process_group
     update = LeagueTrainer.update
 
     def check_replicas(league):
+        assert league.store.cache_size == (24 if args.resume else league.config.cache_size)
         result = update(league)
         digest = sha256()
         for learner in league.learners:
@@ -65,6 +66,7 @@ def ddp_league_worker(rank, directory):
     with patch.object(LeagueTrainer, "update", check_replicas):
         for index, windows in enumerate((5, 2)):
             args.resume = index > 0
+            args.opponent_cache_size = 24 if args.resume else None
             args.windows = windows
             method = (directory / f"rendezvous-{index}").as_uri()
             with patch.object(torch.distributed, "init_process_group",
@@ -147,6 +149,45 @@ class MatchmakingTests(unittest.TestCase):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_rollout_batches_critic_values_across_frozen_opponents(self):
+        def collect(batch, widths=(4, 4, 4, 4)):
+            collector = RolloutCollector.__new__(RolloutCollector)
+            collector.offset, collector.profile = 0, False
+            collector.action_rng = np.random.default_rng(17)
+            collector.slots = [
+                dict(gid=i, learner=0, opponent=opponent, deck_ids=("live", opponent), decisions=0,
+                     request=dict(seat=seat, option_id=i, token_feat=[None] * widths[i], opt_feat=[None]))
+                for i, (opponent, seat) in enumerate((("a", 1), ("b", 0), ("b", 1), ("a", 1)))
+            ]
+            collector._exchange = lambda commands: {
+                i: (None, dict(terminated=True, result=0, reason="terminal")) for i in commands
+            }
+            critic_batches = []
+
+            def infer(requests, _device, _rng, *, values_only=False):
+                ids = [request["option_id"] for request in requests]
+                if values_only:
+                    critic_batches.append(ids)
+                    return [i / 10 for i in ids]
+                return [([i], 0.5, -0.5, 0.25, 1) for i in ids]
+
+            model = SimpleNamespace(infer=infer)
+            collector.opponents = SimpleNamespace(get=lambda _: model)
+            rows, finishes, bootstrap = collector.collect(model, "cpu", 4, interaction_budget=4,
+                                                           batch_opponent_values=batch)
+            return critic_batches, rows, finishes, bootstrap
+
+        separate, *baseline = collect(False)
+        merged, *optimized = collect(True)
+        self.assertEqual(separate, [[0, 3], [2]])
+        self.assertEqual(merged, [[0, 2, 3]])
+        self.assertEqual(optimized, baseline)
+        rows = optimized[0]
+        self.assertEqual([row["value"] for row in rows], [0, 0.5, 0.2, 0.3])
+        self.assertEqual([row["action"] for row in rows if row["on_policy"]], [[1]])
+        uneven = (4, 4, 80, 4)
+        self.assertEqual(collect(True, uneven), collect(False, uneven))
+
     def test_production_history_manifest_uses_numbered_archives(self):
         root = Path(__file__).resolve().parents[1]
         cfg = LeagueConfig.read(root / "configs" / "stage1-league.json")

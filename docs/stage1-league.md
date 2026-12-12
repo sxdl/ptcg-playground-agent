@@ -17,6 +17,8 @@ python -m unittest discover -s tests
 
 在原来的八卡训练服务器上使用新入口。可用 `LEAGUE_CONFIG`、`LEAGUE_RUN_DIR` 和 `LEAGUE_WINDOWS` 覆盖启动器的默认配置、输出目录和窗口数。
 
+八卡启动器默认每卡缓存 24 个冻结对手。用 `LEAGUE_OPPONENT_CACHE_SIZE` 或训练参数 `--opponent-cache-size` 覆盖，新任务和恢复任务都会使用该运行参数。启动时 stdout 的 `league_runtime` 记录实际缓存容量。
+
 ```bash
 bash launch_stage1_league.sh
 bash launch_stage1_league.sh --resume

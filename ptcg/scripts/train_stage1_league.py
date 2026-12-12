@@ -40,6 +40,11 @@ def train_league(args, device, world):
         league = stack.enter_context(LeagueTrainer(args.run_dir, device, config,
                                                    resume=args.resume or parallel is not None, parallel=parallel))
         league.check_training_topology()
+        if args.opponent_cache_size is not None:
+            league.store.cache_size = args.opponent_cache_size
+        if league.rank == 0:
+            print(json.dumps(dict(event="league_runtime", opponent_cache_size=league.store.cache_size,
+                                  ranks=league.world, start_window=league.tick)), flush=True)
         if not args.resume:
             league.save()
         for index in range(args.windows):
@@ -65,6 +70,7 @@ def main():
     train.add_argument("--resume", action="store_true")
     train.add_argument("--windows", type=int, required=True, help="number of additional rollout windows")
     train.add_argument("--save-every", type=int, default=10)
+    train.add_argument("--opponent-cache-size", type=int, help="frozen policies per rank, including on resume")
     report = subparsers.add_parser("report")
     report.add_argument("--games", type=int)
     report.add_argument("--round-robin", action="store_true", help="evaluate all historical pairs on test decks")
@@ -100,6 +106,8 @@ def main():
         return
     if args.windows < 1 or args.save_every < 1:
         parser.error("--windows and --save-every must be positive")
+    if args.opponent_cache_size is not None and args.opponent_cache_size < 1:
+        parser.error("--opponent-cache-size must be positive")
     if args.config is None and not args.resume:
         parser.error("a new run requires --config")
     if world > 1 and int(os.environ.get("LOCAL_WORLD_SIZE", str(world))) != world:

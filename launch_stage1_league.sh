@@ -15,4 +15,5 @@ done
 
 exec uv run -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 --max-restarts=0 \
   -m ptcg.scripts.train_stage1_league train --device cuda \
+  --opponent-cache-size "${LEAGUE_OPPONENT_CACHE_SIZE:-24}" \
   --run-dir "${LEAGUE_RUN_DIR:-runs/stage1-league}" --windows "${LEAGUE_WINDOWS:-500}" "${config[@]}" "$@"
