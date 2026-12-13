@@ -8,8 +8,10 @@ from pathlib import Path
 
 import torch
 
+from ptcg.decks import save_deck_snapshot
 from ptcg.stage1_league import run_writer, save_checkpoint
 from ptcg.stage1_league_config import LeagueConfig
+from ptcg.stage1_league_deck_log import FILENAME, append_record, export_standings, start_session
 from ptcg.stage1_league_ddp import LeagueDDP
 from ptcg.stage1_league_train import LeagueTrainer
 
@@ -45,11 +47,17 @@ def train_league(args, device, world):
         if league.rank == 0:
             print(json.dumps(dict(event="league_runtime", opponent_cache_size=league.store.cache_size,
                                   ranks=league.world, start_window=league.tick)), flush=True)
+            deck_log = stack.enter_context((args.run_dir / FILENAME).open("a+b"))
+            pool = [] if league.main.sampler.random_decks else league.main.sampler.pool
+            if pool:
+                save_deck_snapshot(pool, args.run_dir / "deck_pool.json")
+            start_session(deck_log, league.tick, pool)
         if not args.resume:
             league.save()
         for index in range(args.windows):
             update = league.update()
             if league.rank == 0:
+                append_record(deck_log, league.last_deck_metrics)
                 print(json.dumps(update, allow_nan=False), flush=True)
             schedule = league.config.report_every
             due = (schedule and update["learner"] == league.main.id and update["ppo"] is not None
@@ -77,11 +85,31 @@ def main():
     export = subparsers.add_parser("export")
     export.add_argument("--learner", help="learner ID (defaults to Main)")
     export.add_argument("--output", required=True, type=Path)
+    decks = subparsers.add_parser("deck-stats", help="export live training deck standings")
+    decks.add_argument("--run-dir", required=True, type=Path)
+    decks.add_argument("--output", type=Path)
+    decks.add_argument("--learner", default="main")
+    decks.add_argument("--last-windows", type=int, help="most recent windows for the selected learner")
+    decks.add_argument("--min-games", type=int, default=0, help="minimum completed games per deck")
     for subparser in (train, report, export):
         subparser.add_argument("--run-dir", required=True, type=Path)
         subparser.add_argument("--device", default="auto")
     args = parser.parse_args()
     world = int(os.environ.get("WORLD_SIZE", "1"))
+    if args.command == "deck-stats":
+        if world > 1:
+            parser.error("deck-stats runs in one process")
+        if (args.last_windows is not None and args.last_windows < 1) or args.min_games < 0:
+            parser.error("--last-windows must be positive and --min-games nonnegative")
+        if not (args.run_dir / FILENAME).is_file():
+            parser.error(f"missing {args.run_dir / FILENAME}")
+        output = args.output or args.run_dir / "deck_stats.csv"
+        if output.resolve() == (args.run_dir / FILENAME).resolve():
+            parser.error("--output must differ from the window log")
+        windows, count = export_standings(args.run_dir, output, args.learner, last_windows=args.last_windows,
+                                          min_games=args.min_games)
+        print(f"{windows} {args.learner} windows, {count} decks -> {output}")
+        return
     device = args.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"

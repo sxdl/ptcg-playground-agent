@@ -28,8 +28,9 @@ from ptcg.stage1_league import (
     import_round_robin, pfsp_probabilities, policy_digest, save_checkpoint,
 )
 from ptcg.stage1_league_config import DEFAULT_LEARNERS, LeagueConfig
+from ptcg.stage1_league_deck_log import FILENAME, append_record, deck_result, deck_standings, start_session
 from ptcg.stage1_league_eval import evaluate_pair, matrix_report, summarize_pair
-from ptcg.stage1_league_train import LeagueTrainer
+from ptcg.stage1_league_train import LeagueTrainer, MatchWindow
 from ptcg.stage1_model import ModelConfig
 from ptcg.stage1_sampling import DeckSampler
 
@@ -149,6 +150,55 @@ class MatchmakingTests(unittest.TestCase):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_deck_metrics_use_learner_seat_and_exclude_incomplete_games(self):
+        with tempfile.TemporaryDirectory() as directory, LeagueTrainer(directory, "cpu", config()) as league:
+            learner = league.main
+            window = MatchWindow(league, learner)
+            learner.buffer = RolloutRows([])
+            finishes = [
+                dict(learner=seat, deck_ids=decks, result=result, terminated=terminated, opponent_id=window.self_play.id)
+                for seat, decks, result, terminated in (
+                    (0, ("tested", "opponent"), 0, True),
+                    (1, ("opponent", "tested"), 0, True),
+                    (1, ("opponent", "tested"), 2, True),
+                    (1, ("opponent", "tested"), None, False),
+                )
+            ]
+            terminal, *_ = league.summarize_rollout(learner, window, finishes)
+            self.assertEqual(terminal, 3)
+            self.assertEqual(league.last_deck_metrics["learner_version"], "live:main:0:0")
+            self.assertEqual(league.last_deck_metrics["decks"], {
+                "tested": dict(wins=1, losses=1, draws=1, incomplete_games=1, training_decisions=0,
+                               completed_games=3, win_rate=1 / 3, score_rate=0.5),
+            })
+
+    def test_deck_standings_follow_resume_timeline_and_ignore_partial_appends(self):
+        def row(window, learner, **counts):
+            return dict(window=window, learner=learner, decks={"a": deck_result(counts)})
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / FILENAME
+            pool = [dict(id="a", archetype="A"), dict(id="never_finished", archetype="B")]
+            with log.open("a+b") as stream:
+                start_session(stream, 0, pool)
+                append_record(stream, row(1, "main", wins=1, training_decisions=20))
+                append_record(stream, row(2, "main_exploiter", wins=8))
+                append_record(stream, row(3, "main", wins=9))
+                stream.write(b"{")
+            with log.open("a+b") as stream:
+                start_session(stream, 2, pool)
+                append_record(stream, row(3, "main", draws=1, losses=1, incomplete_games=2, training_decisions=40))
+                stream.write(b"{")
+            rows, windows = deck_standings(log, "main")
+            self.assertEqual(windows, 2)
+            self.assertEqual(rows[0], dict(deck_id="a", archetype="A", wins=1, losses=1, draws=1,
+                                           incomplete_games=2, training_decisions=60, completed_games=3,
+                                           win_rate=1 / 3, score_rate=0.5))
+            self.assertIsNone(rows[1]["score_rate"])
+            recent, windows = deck_standings(log, "main", last_windows=1)
+            self.assertEqual(windows, 1)
+            self.assertEqual(recent[0]["score_rate"], 0.25)
+
     def test_rollout_batches_critic_values_across_frozen_opponents(self):
         def collect(batch, widths=(4, 4, 4, 4)):
             collector = RolloutCollector.__new__(RolloutCollector)
@@ -216,6 +266,15 @@ class TrainerTests(unittest.TestCase):
             self.assertNotEqual(states[0]["deck_rng"], states[1]["deck_rng"])
             self.assertEqual([state["next_gid"] % 2 for state in states], [0, 1])
             self.assertTrue(all(result["last_update"]["transitions_by_rank"]))
+            lines = [json.loads(line) for line in (run / FILENAME).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([line["resume_from_window"] for line in lines if "resume_from_window" in line], [0, 5])
+            self.assertEqual([line["window"] for line in lines if "window" in line], list(range(1, 8)))
+            pool = json.loads((run / "deck_pool.json").read_text(encoding="utf-8"))
+            self.assertEqual(lines[0]["archetypes"], {deck["id"]: deck["archetype"] for deck in pool})
+            decks = lines[-1]["decks"]
+            self.assertEqual(sum(row["completed_games"] for row in decks.values()), result["last_update"]["terminal_games"])
+            self.assertEqual(sum(row["training_decisions"] for row in decks.values()),
+                             sum(result["last_update"]["transitions_by_rank"]))
             with LeagueTrainer(run, "cpu", resume=True) as inspection:
                 with self.assertRaisesRegex(ValueError, "requires 2 ranks"):
                     inspection.check_training_topology()

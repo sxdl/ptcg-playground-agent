@@ -30,6 +30,18 @@ python -m ptcg.scripts.train_stage1_league report --run-dir runs/stage1-league -
 
 `league_latest.pt` 和 `policies/` 共同构成恢复点，迁移时需复制两者。恢复点保留四个模型和优化器、冻结快照索引、Payoff、卡组池、角色计数和每个 rank 的采样 RNG 流。滚动恢复点默认每十个窗口以及命令结束时保存。正式训练在同一节点运行八个 NCCL rank，每个窗口由八卡共同采样并同步更新一个 Learner。正式配置每个窗口共 131,072 次引擎决策，分给八个 rank，每 rank 16 个 CPU 环境 worker。rank 0 负责资格评估、入池、重置和持久化。恢复训练使用相同的 rank 数，报告和策略导出可用单进程读取。
 
+## 训练中的卡组胜率
+
+训练期间，rank 0 在每个采样窗口结束后把所有 rank 的卡组战绩追加到 `deck_metrics.jsonl`。每条记录带有 Learner、Generation 和采样时的策略版本，只统计当前 Learner 使用的卡组。已结束的对局记录胜、负、和，异常中断单独计数。窗口结束时仍在进行的对局不计入胜率。恢复训练时会记录所加载的窗口，导出会跳过恢复点之后已作废的旧数据。旧版本训练只保存了按对手汇总的战绩，卡组胜率从启用日志后的窗口开始积累。
+
+可在训练运行时另开终端导出 CSV，无需读取 Checkpoint。以下命令查看 Main 最近 50 个采样窗口中有效局数至少 20 的卡组。去掉 `--last-windows` 可汇总该 Learner 的全部已记录窗口。去掉 `--min-games` 可导出完整的固定卡组池，缺少有效对局的卡组胜率为空。
+
+```bash
+python -m ptcg.scripts.train_stage1_league deck-stats --run-dir runs/stage1-league --learner main --last-windows 50 --min-games 20 --output runs/stage1-league/main_deck_stats.csv
+```
+
+`win_rate` 为胜局比例，`score_rate` 将和局计半分并作为 CSV 的排序依据。用 `deck_id` 对照同目录的 `deck_pool.json` 可找到该构筑的 60 张牌。对手和行为策略随训练改变，可用这份战绩做初筛，再用冻结策略和固定对手做 BO3 比较。
+
 ## 模型、配对和晋升
 
 - Main 在窗口开始时使用自身的最新权重构建冻结 Self-Play 对手。其余训练对手来自已发布版本或历史池。各 Learner 只有自己席位的动作和旧对数概率进入 PPO，现有 Critic 继续用于跨回合 GAE。

@@ -21,6 +21,7 @@ from .stage1_league import (
     import_round_robin, policy_digest, read_policy, save_checkpoint, score,
 )
 from .stage1_league_config import LeagueConfig
+from .stage1_league_deck_log import deck_result
 from .stage1_league_eval import evaluate_pair, matrix_report
 from .stage1_model import CHECKPOINT_FORMAT, ModelConfig, StageOneNet
 from .stage1_sampling import DeckSampler
@@ -167,6 +168,7 @@ class LeagueTrainer:
         self.best = {}
         self.promotions = []
         self.last_update = None
+        self.last_deck_metrics = None
         self.payoff = Payoff(config.payoff_half_life, config.payoff_prior, config.min_effective,
                              state["payoff"] if state else None)
         initial = {}
@@ -380,13 +382,21 @@ class LeagueTrainer:
 
     def summarize_rollout(self, learner, window, finishes):
         totals = defaultdict(lambda: [0, 0])
+        deck_outcomes = defaultdict(Counter)
         terminals = 0
         for finish in finishes:
-            if finish["terminated"]:
+            seat = finish["learner"]
+            deck = finish["deck_ids"][seat]
+            if not finish["terminated"]:
+                deck_outcomes[deck]["incomplete_games"] += 1
+            else:
                 terminals += 1
+                outcome = score(finish["result"], seat)
+                label = {1: "wins", 0.5: "draws", 0: "losses"}[outcome]
+                deck_outcomes[deck][label] += 1
                 if finish["opponent_id"] != window.self_play.id:
                     entry = totals[finish["opponent_id"]]
-                    entry[0] += score(finish["result"], finish["learner"])
+                    entry[0] += outcome
                     entry[1] += 1
         entropy = defaultdict(lambda: [0, 0, 0])
         for row in learner.buffer:
@@ -394,14 +404,15 @@ class LeagueTrainer:
             counts[0] += row["normalized_entropy_sum"]
             counts[1] += row["entropy_steps"]
             counts[2] += 1
-        local = (terminals, len(learner.buffer), window.choices, dict(totals), dict(entropy))
+        local = (terminals, len(learner.buffer), window.choices, dict(totals), dict(entropy), dict(deck_outcomes))
         reports = self.parallel.gather(local) if self.parallel else [local]
         terminal_games = sum(report[0] for report in reports)
         transitions = [report[1] for report in reports]
         choices = Counter()
         payoff = defaultdict(lambda: [0, 0])
         deck_entropy = defaultdict(lambda: [0, 0, 0])
-        for _, _, counts, results, decks in reports:
+        outcomes = defaultdict(Counter)
+        for _, _, counts, results, decks, counts_by_deck in reports:
             choices.update(counts)
             for id, (points, games) in results.items():
                 payoff[id][0] += points
@@ -410,6 +421,8 @@ class LeagueTrainer:
                 deck_entropy[id][0] += value
                 deck_entropy[id][1] += steps
                 deck_entropy[id][2] += decisions
+            for id, counts in counts_by_deck.items():
+                outcomes[id].update(counts)
         historical_id = learner.version("historical").id
         archive = next((version for version in reversed(self.history) if version.id == historical_id), None)
         for id, (points, games) in payoff.items():
@@ -421,6 +434,14 @@ class LeagueTrainer:
                 rate, measured = self.estimate(learner, opponent)
                 if measured:
                     self.best[opponent.id] = max(rate, self.best.get(opponent.id, 0))
+        decks = {}
+        for id in sorted(outcomes.keys() | deck_entropy.keys()):
+            row = outcomes[id]
+            row["training_decisions"] = deck_entropy.get(id, (0, 0, 0))[2]
+            decks[id] = deck_result(row)
+        self.last_deck_metrics = dict(window=self.tick, learner=learner.id, behavior_update=window.live.update,
+                                      generation=window.live.generation, learner_version=window.live.id,
+                                      decks=decks)
         return terminal_games, transitions, choices, deck_entropy
 
     def update(self):
