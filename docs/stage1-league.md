@@ -19,6 +19,8 @@ python -m unittest discover -s tests
 
 八卡启动器默认每卡缓存 24 个冻结对手。用 `LEAGUE_OPPONENT_CACHE_SIZE` 或训练参数 `--opponent-cache-size` 覆盖，新任务和恢复任务都会使用该运行参数。启动时 stdout 的 `league_runtime` 记录实际缓存容量。
 
+单机八卡启动器将 NCCL 的 socket 接口设为 `lo`。如果容器需要使用其他可见接口，可用 `LEAGUE_NCCL_SOCKET_IFNAME` 指定，例如 `'=eth0'`。
+
 ```bash
 bash launch_stage1_league.sh
 bash launch_stage1_league.sh --resume

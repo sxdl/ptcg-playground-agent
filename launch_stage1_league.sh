@@ -2,6 +2,8 @@
 set -e
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export PATH="/opt/conda/bin:$HOME/.local/bin:$PATH"
+# All local ranks share a network namespace, even when the host NIC is hidden from the job.
+export NCCL_SOCKET_IFNAME="${LEAGUE_NCCL_SOCKET_IFNAME:-=lo}"
 if ! command -v uv >/dev/null 2>&1; then
   python -m pip install uv
 fi
