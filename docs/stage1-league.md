@@ -46,6 +46,22 @@ python -m ptcg.scripts.train_stage1_league deck-stats --run-dir runs/stage1-leag
 
 `win_rate` 为胜局比例，`score_rate` 将和局计半分并作为 CSV 的排序依据。用 `deck_id` 对照同目录的 `deck_pool.json` 可找到该构筑的 60 张牌。对手和行为策略随训练改变，可用这份战绩做初筛，再用冻结策略和固定对手做 BO3 比较。
 
+## 导出供本地 Meta 选牌使用的胜率矩阵
+
+在服务器运行以下命令。它冻结 `league_latest.pt` 中的最新 Main，并自动选择最多 3 个更早的 Main，按相同的对手卡组面板进行独立对局。两个席位都使用该份冻结策略及 greedy 推理。卡组对手面板默认沿用此前 Kaggle 筛选的 28 套。更早的候选来自恢复点仍能定位的发布版本和历史快照。新版训练会为之后的每次 Main 发布保留版本索引。
+
+```bash
+uv run --no-sync -m ptcg.scripts.stage1_league_meta export --run-dir runs/stage1-league --recent 3 --games-per-pair 1 --device cuda:0 --workers 48 --output runs/stage1-meta/current
+```
+
+下载生成的 `runs/stage1-meta/current/main-meta.tar.gz`。其中 `policies/` 是推理权重，`manifest.json` 是双方完整卡组、对手权重和策略版本，`matchups.csv` 为每个版本保存己方构筑 × 对手构筑的胜、负、和及有效局数。`rankings.csv` 按面板默认权重加权，和局计半分。技术局单列，`meta_coverage` 表示可用对手样本覆盖的权重比例。默认每格 1 局供初筛。将 `--games-per-pair` 提到 4 会补齐每格四个座位与先后手组合。用同一输出目录续跑会沿用已经冻结的版本与面板并复用已完成的对局。要评估更新的 Main 或换面板，请使用新输出目录。`--panel` 接受含 `opponents` 数组的 JSON，数组每项包含 `cards`、可选的 `archetype` 与 `weight`。
+
+本地从解压后的 `manifest.json` 取对手 `id`，用 JSON 对象映射到该环境的出场权重。省略的对手按零权重处理。用下面的命令重新加权，已评估的矩阵可直接复用。
+
+```bash
+python -m ptcg.scripts.stage1_league_meta rank --bundle path/to/extracted --weights meta-weights.json --output local-ranking.csv
+```
+
 ## 模型、配对和晋升
 
 - Main 在窗口开始时使用自身的最新权重构建冻结 Self-Play 对手。其余训练对手来自已发布版本或历史池。各 Learner 只有自己席位的动作和旧对数概率进入 PPO，现有 Critic 继续用于跨回合 GAE。

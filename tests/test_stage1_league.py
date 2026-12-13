@@ -64,7 +64,8 @@ def ddp_league_worker(rank, directory):
         for learner in league.learners:
             for weight in learner.net.state_dict().values():
                 digest.update(weight.detach().contiguous().numpy().tobytes())
-        snapshots = league.parallel.gather((digest.hexdigest(), league.history, league.promotions))
+        snapshots = league.parallel.gather((digest.hexdigest(), league.history, league.promotions,
+                                            league.main_publications))
         assert snapshots[0] == snapshots[1]
         return result
 
@@ -267,6 +268,7 @@ class TrainerTests(unittest.TestCase):
             self.assertEqual(result["config"]["sampling"]["opponent_sampling"], "archetype")
             self.assertEqual(result["rollout_world"], 2)
             self.assertEqual(result["tick"], 7)
+            self.assertEqual([row["update"] for row in result["main_publications"]], [1, 2, 3])
             self.assertEqual(result["interactions"], 7 * cfg.interactions_per_update)
             self.assertEqual({row["version"]["learner"] for row in result["promotions"]},
                              {"main_exploiter", "league_exploiter_a", "league_exploiter_b"})

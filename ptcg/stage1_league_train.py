@@ -171,6 +171,7 @@ class LeagueTrainer:
         self.qualification_interactions = 0
         self.best = {}
         self.promotions = []
+        self.main_publications = []
         self.last_update = None
         self.last_deck_metrics = None
         self.payoff = Payoff(config.payoff_half_life, config.payoff_prior, config.min_effective,
@@ -293,6 +294,8 @@ class LeagueTrainer:
             setattr(self, key, [Version(**row) for row in state[key]])
         for key in ("initial", "published"):
             setattr(self, key, {id: Version(**row) for id, row in state[key].items()})
+        self.main_publications = [Version(**row) for row in state.get(
+            "main_publications", [state["published"][self.main.id]])]
         versions = (*self.history, *self.held_out, *self.initial.values(), *self.published.values())
         missing = [str(self.store.path(version)) for version in versions
                    if version.digest and not self.store.path(version).is_file()]
@@ -320,7 +323,7 @@ class LeagueTrainer:
             state["rank_rollouts"] = rank_rollouts
         for key in ("tick", "interactions", "best", "promotions", "last_update"):
             state[key] = getattr(self, key)
-        for key in ("history", "fixed_history", "held_out"):
+        for key in ("history", "fixed_history", "held_out", "main_publications"):
             state[key] = [asdict(version) for version in getattr(self, key)]
         for key in ("initial", "published"):
             state[key] = {id: asdict(version) for id, version in getattr(self, key).items()}
@@ -509,6 +512,8 @@ class LeagueTrainer:
         if self.rank == 0 or change is None:
             return
         self.history.extend(change["history"])
+        if learner.role == MAIN and self.published[learner.id] != change["published"]:
+            self.main_publications.append(change["published"])
         self.published[learner.id] = change["published"]
         self.promotions.extend(change["promotions"])
         if any(row["reset"] is not None for row in change["promotions"]):
@@ -529,6 +534,7 @@ class LeagueTrainer:
                 self.history.append(self.snapshot(learner, "historical"))
             if learner.updates % config.publish_every == 0:
                 self.published[learner.id] = self.snapshot(learner, "published")
+                self.main_publications.append(self.published[learner.id])
             return
         age = learner.updates - learner.cycle_start
         reason = None

@@ -11,7 +11,6 @@ import shutil
 
 import numpy as np
 
-from .stage1_actions import sample_selection
 from .stage1_encode import VisibleHistory, encode_decision
 
 
@@ -113,6 +112,8 @@ class EvaluationPolicy:
 
     def act(self, obs, deck, history, rng, deterministic):
         sel = obs["select"]
+        if self.model is None or self.legacy:
+            from .stage1_actions import sample_selection
         if self.model is None:
             scores = np.zeros(len(sel["option"]) + 1)
             return sample_selection(scores, sel["minCount"], sel["maxCount"], rng)[0]
