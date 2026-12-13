@@ -30,6 +30,8 @@ python -m ptcg.scripts.train_stage1_league report --run-dir runs/stage1-league -
 
 `league_latest.pt` 和 `policies/` 共同构成恢复点，迁移时需复制两者。恢复点保留四个模型和优化器、冻结快照索引、Payoff、卡组池、角色计数和每个 rank 的采样 RNG 流。滚动恢复点默认每十个窗口以及命令结束时保存。正式训练在同一节点运行八个 NCCL rank，每个窗口由八卡共同采样并同步更新一个 Learner。正式配置每个窗口共 131,072 次引擎决策，分给八个 rank，每 rank 16 个 CPU 环境 worker。rank 0 负责资格评估、入池、重置和持久化。恢复训练使用相同的 rank 数，报告和策略导出可用单进程读取。
 
+正式联赛配置的学习方和对手方均用 `archetype` 抽牌，先对家族标签等概率抽样，再对该家族内的不同构筑等概率抽样。用八卡启动器执行 `--resume` 时，从恢复点继续并将双方采样切换到 `archetype`，新模式随训练检查点保存。直接调用 Python 入口续跑时可用 `--deck-sampling archetype` 切换，省略则沿用保存的模式。启动时 `league_runtime` 会打印双方实际使用的模式。
+
 ## 训练中的卡组胜率
 
 训练期间，rank 0 在每个采样窗口结束后把所有 rank 的卡组战绩追加到 `deck_metrics.jsonl`。每条记录带有 Learner、Generation 和采样时的策略版本，只统计当前 Learner 使用的卡组。已结束的对局记录胜、负、和，异常中断单独计数。窗口结束时仍在进行的对局不计入胜率。恢复训练时会记录所加载的窗口，导出会跳过恢复点之后已作废的旧数据。旧版本训练只保存了按对手汇总的战绩，卡组胜率从启用日志后的窗口开始积累。

@@ -13,6 +13,10 @@
   ],
   "test_decks": "stage1-league-test-decks.json",
   "deck_mode": "pool",
+  "sampling": {
+    "learner_sampling": "archetype",
+    "opponent_sampling": "archetype"
+  },
   "workers": 128,
   "interactions_per_update": 131072,
   "publish_every": 10,

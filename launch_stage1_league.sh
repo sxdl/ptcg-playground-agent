@@ -9,7 +9,7 @@ fi
 config=(--config "${LEAGUE_CONFIG:-configs/stage1-league.json}")
 for argument in "$@"; do
   if [[ "$argument" == --resume ]]; then
-    config=()
+    config=(--deck-sampling archetype)
   fi
 done
 

@@ -40,13 +40,16 @@ def train_league(args, device, world):
         else:
             stack.enter_context(run_writer(args.run_dir))
         league = stack.enter_context(LeagueTrainer(args.run_dir, device, config,
-                                                   resume=args.resume or parallel is not None, parallel=parallel))
+                                                   resume=args.resume or parallel is not None, parallel=parallel,
+                                                   deck_sampling=args.deck_sampling))
         league.check_training_topology()
         if args.opponent_cache_size is not None:
             league.store.cache_size = args.opponent_cache_size
         if league.rank == 0:
             print(json.dumps(dict(event="league_runtime", opponent_cache_size=league.store.cache_size,
-                                  ranks=league.world, start_window=league.tick)), flush=True)
+                                  ranks=league.world, start_window=league.tick,
+                                  learner_sampling=league.config.sampling.learner_sampling,
+                                  opponent_sampling=league.config.sampling.opponent_sampling)), flush=True)
             deck_log = stack.enter_context((args.run_dir / FILENAME).open("a+b"))
             pool = [] if league.main.sampler.random_decks else league.main.sampler.pool
             if pool:
@@ -79,6 +82,8 @@ def main():
     train.add_argument("--windows", type=int, required=True, help="number of additional rollout windows")
     train.add_argument("--save-every", type=int, default=10)
     train.add_argument("--opponent-cache-size", type=int, help="frozen policies per rank, including on resume")
+    train.add_argument("--deck-sampling", choices=("uniform", "archetype", "matches"),
+                       help="override both deck sampling modes when resuming")
     report = subparsers.add_parser("report")
     report.add_argument("--games", type=int)
     report.add_argument("--round-robin", action="store_true", help="evaluate all historical pairs on test decks")
@@ -136,6 +141,8 @@ def main():
         parser.error("--windows and --save-every must be positive")
     if args.opponent_cache_size is not None and args.opponent_cache_size < 1:
         parser.error("--opponent-cache-size must be positive")
+    if args.deck_sampling is not None and not args.resume:
+        parser.error("--deck-sampling requires --resume. For a new run, use the sampling section of --config")
     if args.config is None and not args.resume:
         parser.error("a new run requires --config")
     if world > 1 and int(os.environ.get("LOCAL_WORLD_SIZE", str(world))) != world:

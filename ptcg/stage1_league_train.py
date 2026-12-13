@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import combinations
 import json
 from pathlib import Path
@@ -137,7 +137,7 @@ class MatchWindow:
 
 
 class LeagueTrainer:
-    def __init__(self, directory, device, config=None, *, resume=False, parallel=None):
+    def __init__(self, directory, device, config=None, *, resume=False, parallel=None, deck_sampling=None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.device = device
@@ -153,6 +153,10 @@ class LeagueTrainer:
             if config is not None and asdict(config) != state["config"]:
                 raise ValueError("resume requires the original league configuration")
             config = LeagueConfig.from_dict(state["config"])
+            if deck_sampling is not None:
+                sampling = replace(config.sampling, learner_sampling=deck_sampling, opponent_sampling=deck_sampling)
+                config = replace(config, sampling=sampling)
+                config.validate()
         elif self.checkpoint.exists():
             raise FileExistsError(f"{self.checkpoint} exists; pass --resume or choose a new run directory")
         self.config = config

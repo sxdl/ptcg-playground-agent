@@ -49,12 +49,16 @@ def config(**overrides):
 
 def ddp_league_worker(rank, directory):
     args = SimpleNamespace(config=directory / "config.json", resume=False,
-                           run_dir=directory / "run", windows=5, save_every=2, opponent_cache_size=None)
+                           run_dir=directory / "run", windows=5, save_every=2, opponent_cache_size=None,
+                           deck_sampling=None)
     init_group = torch.distributed.init_process_group
     update = LeagueTrainer.update
 
     def check_replicas(league):
         assert league.store.cache_size == (24 if args.resume else league.config.cache_size)
+        mode = "archetype" if args.resume else "uniform"
+        for learner in league.learners:
+            assert learner.sampler.config.learner_sampling == learner.sampler.config.opponent_sampling == mode
         result = update(league)
         digest = sha256()
         for learner in league.learners:
@@ -68,6 +72,7 @@ def ddp_league_worker(rank, directory):
         for index, windows in enumerate((5, 2)):
             args.resume = index > 0
             args.opponent_cache_size = 24 if args.resume else None
+            args.deck_sampling = "archetype" if args.resume else None
             args.windows = windows
             method = (directory / f"rendezvous-{index}").as_uri()
             with patch.object(torch.distributed, "init_process_group",
@@ -241,6 +246,8 @@ class TrainerTests(unittest.TestCase):
     def test_production_history_manifest_uses_numbered_archives(self):
         root = Path(__file__).resolve().parents[1]
         cfg = LeagueConfig.read(root / "configs" / "stage1-league.json")
+        self.assertEqual(cfg.sampling.learner_sampling, "archetype")
+        self.assertEqual(cfg.sampling.opponent_sampling, "archetype")
         self.assertEqual(len(cfg.historical), 15)
         for entry in cfg.historical:
             self.assertEqual(Path(entry["checkpoint"]),
@@ -256,6 +263,8 @@ class TrainerTests(unittest.TestCase):
             torch.multiprocessing.spawn(ddp_league_worker, args=(root,), nprocs=2)
             run = root / "run"
             result = torch.load(run / "league_latest.pt", weights_only=True)
+            self.assertEqual(result["config"]["sampling"]["learner_sampling"], "archetype")
+            self.assertEqual(result["config"]["sampling"]["opponent_sampling"], "archetype")
             self.assertEqual(result["rollout_world"], 2)
             self.assertEqual(result["tick"], 7)
             self.assertEqual(result["interactions"], 7 * cfg.interactions_per_update)
