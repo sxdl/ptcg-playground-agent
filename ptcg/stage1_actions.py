@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import numpy as np
-import torch
 
 
 def sample_selection(scores, minimum, maximum, rng, deterministic=False):
@@ -37,6 +36,8 @@ def sample_selection(scores, minimum, maximum, rng, deterministic=False):
 
 def selection_statistics(scores, valid, picks, lengths, minimum, maximum):
     """Joint log probability and sum of conditional entropies per decision."""
+    import torch
+
     stop = scores.shape[1] - 1
     available = valid
     joint = scores[:, stop] * 0

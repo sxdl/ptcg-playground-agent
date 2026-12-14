@@ -62,6 +62,16 @@ uv run --no-sync -m ptcg.scripts.stage1_league_meta export --run-dir runs/stage1
 python -m ptcg.scripts.stage1_league_meta rank --bundle path/to/extracted --weights meta-weights.json --output local-ranking.csv
 ```
 
+## 冻结 Main u400 的 Exploiter 实验
+
+实验使用独立运行目录。配置只需四个 Learner 和 `archetype` 采样。Main 的初始化文件指向 `main_u400.pt`，其余 Learner 的 `checkpoint` 指定各自起点。三个 Exploiter 交替训练，所有训练对手固定为 u400。达到阈值的分支停止，其他分支继续至训练上限。
+
+```bash
+python -m ptcg.scripts.stage1_frozen_main --config experiment.json --run-dir experiment --device cuda:0
+```
+
+默认先测起点，之后每 10 次自身 PPO 更新独立评估 256 局。评估交换牌组归属、座位和先后手。胜率严格超过 70% 时冻结当前 Exploiter 版本，用不同种子的 512 局复核。同一版本两次均超过阈值才算复现。默认上限为每个分支 200 次更新。`training.jsonl` 保存逐窗口训练战绩，`evaluation.jsonl` 保存每次独立评估，`progress.json` 保存进展和各分支的首次越线及复核记录。用同一配置加 `--resume` 可续跑。
+
 ## 模型、配对和晋升
 
 - Main 在窗口开始时使用自身的最新权重构建冻结 Self-Play 对手。其余训练对手来自已发布版本或历史池。各 Learner 只有自己席位的动作和旧对数概率进入 PPO，现有 Critic 继续用于跨回合 GAE。

@@ -451,11 +451,17 @@ class LeagueTrainer:
                                       decks=decks)
         return terminal_games, transitions, choices, deck_entropy
 
+    def select_learner(self):
+        return budget_choice(self.learners, self.shares, self.config.interactions_per_update)
+
+    def match_window(self, learner):
+        return MatchWindow(self, learner)
+
     def update(self):
         config = self.config
-        learner = budget_choice(self.learners, self.shares, config.interactions_per_update)
+        learner = self.select_learner()
         self.tick += 1
-        window = MatchWindow(self, learner)
+        window = self.match_window(learner)
         finishes = self.rollout(learner, window)
         terminal_games, transitions, choices, entropy = self.summarize_rollout(learner, window, finishes)
         for (mode, id), count in choices.items():

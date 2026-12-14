@@ -51,13 +51,13 @@ def worker(conn, history_events, max_decisions):
 
 
 @contextmanager
-def engine_workers(workers, history_events, max_decisions):
+def engine_workers(workers, history_events, max_decisions, *, target=worker):
     context = mp.get_context("spawn")
     slots = []
     try:
         for _ in range(workers):
             parent, child = context.Pipe()
-            proc = context.Process(target=worker, args=(child, history_events, max_decisions), daemon=True)
+            proc = context.Process(target=target, args=(child, history_events, max_decisions), daemon=True)
             try:
                 proc.start()
             except Exception:
