@@ -72,6 +72,12 @@ python -m ptcg.scripts.stage1_frozen_main --config experiment.json --run-dir exp
 
 默认先测起点，之后每 10 次自身 PPO 更新独立评估 256 局。评估交换牌组归属、座位和先后手。胜率严格超过 70% 时冻结当前 Exploiter 版本，用不同种子的 512 局复核。同一版本两次均超过阈值才算复现。默认上限为每个分支 200 次更新。`training.jsonl` 保存逐窗口训练战绩，`evaluation.jsonl` 保存每次独立评估，`progress.json` 保存进展和各分支的首次越线及复核记录。用同一配置加 `--resume` 可续跑，加 `--only main_exploiter` 可把训练窗口集中给一个分支。
 
+要观察更长的走势，可用 `--max-updates 500 --continue-after-threshold` 续跑。这样即使首次通过复核，也会保留后续到第 500 次更新的评估点。在具备 Matplotlib 的环境中运行以下命令可导出曲线、逐点评估 CSV 和摘要。
+
+```bash
+python -m ptcg.scripts.stage1_exploiter_curve --run-dir experiment --output curve-u500 --target 500 --require-complete
+```
+
 ## 模型、配对和晋升
 
 - Main 在窗口开始时使用自身的最新权重构建冻结 Self-Play 对手。其余训练对手来自已发布版本或历史池。各 Learner 只有自己席位的动作和旧对数概率进入 PPO，现有 Critic 继续用于跨回合 GAE。

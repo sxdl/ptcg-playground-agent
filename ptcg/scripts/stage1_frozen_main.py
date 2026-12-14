@@ -81,8 +81,8 @@ def status(league, exploiters, evaluations, args):
     atomic_json(league.directory / "progress.json", dict(window=league.tick, main_update=league.main.updates,
                                                         main_digest=league.published[league.main.id].digest,
                                                         learners=learners))
-    return [learner for learner in exploiters if not any(
-        learners[learner.id][field] for field in ("confirmed_over_70", "paused", "capped"))]
+    stopped = ("paused", "capped") if args.continue_after_threshold else ("confirmed_over_70", "paused", "capped")
+    return [learner for learner in exploiters if not any(learners[learner.id][field] for field in stopped)]
 
 
 def run(args):
@@ -154,6 +154,8 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--only", metavar="LEARNER_ID", help="give all training windows to one Exploiter")
+    parser.add_argument("--continue-after-threshold", action="store_true",
+                        help="keep training to the update cap even after confirming 70 percent")
     parser.add_argument("--max-updates", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=10)
     parser.add_argument("--eval-games", type=int, default=256)
