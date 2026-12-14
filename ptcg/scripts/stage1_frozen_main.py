@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from time import perf_counter
 
 
 def atomic_json(path, value):
@@ -75,12 +76,13 @@ def status(league, exploiters, evaluations, args):
         learners[learner.id] = dict(updates=learner.updates, interactions=learner.interactions,
                                     first_over_70=first, confirmed_over_70=confirmed,
                                     latest_eval=scores[-1] if scores else None,
+                                    paused=args.only is not None and learner.id != args.only,
                                     capped=learner.updates >= args.max_updates)
     atomic_json(league.directory / "progress.json", dict(window=league.tick, main_update=league.main.updates,
                                                         main_digest=league.published[league.main.id].digest,
                                                         learners=learners))
-    return [learner for learner in exploiters if not learners[learner.id]["confirmed_over_70"]
-            and learner.updates < args.max_updates]
+    return [learner for learner in exploiters if not any(
+        learners[learner.id][field] for field in ("confirmed_over_70", "paused", "capped"))]
 
 
 def run(args):
@@ -104,23 +106,29 @@ def run(args):
         league.main.net.eval().requires_grad_(False)
         frozen = league.store.get(reference)
         exploiters = [learner for learner in league.learners if learner.role != MAIN]
+        selected = [learner for learner in exploiters if args.only is None or learner.id == args.only]
+        if not selected:
+            raise ValueError(f"unknown Exploiter {args.only!r}")
         path = args.run_dir / "evaluation.jsonl"
         evaluations = read_evaluations(path)
         slots = stack.enter_context(engine_workers(args.eval_workers, league.history_events, config.max_decisions,
                                                   target=evaluation_worker))
         if not args.resume:
             league.save()
-        for learner in exploiters:
+        for learner in selected:
             if learner.updates % args.eval_every == 0 or learner.updates == args.max_updates:
                 evaluate_checkpoint(league, learner, frozen, slots, evaluations, args)
         league.active = status(league, exploiters, evaluations, args)
         while league.active:
+            started = perf_counter()
             update = league.update()
+            update_seconds = perf_counter() - started
             totals = Counter()
             for row in league.last_deck_metrics["decks"].values():
                 totals.update({key: row[key] for key in ("wins", "losses", "draws", "completed_games",
                                                          "incomplete_games", "training_decisions")})
-            metrics = dict(event="training", **update, **totals)
+            metrics = dict(event="training", **update, **totals, rollout_seconds=league.rollout_seconds,
+                           update_seconds=update_seconds)
             append(args.run_dir / "training.jsonl", metrics)
             print(json.dumps(metrics, allow_nan=False), flush=True)
             learner = next(item for item in exploiters if item.id == update["learner"])
@@ -145,6 +153,7 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--only", metavar="LEARNER_ID", help="give all training windows to one Exploiter")
     parser.add_argument("--max-updates", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=10)
     parser.add_argument("--eval-games", type=int, default=256)

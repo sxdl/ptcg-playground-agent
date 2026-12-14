@@ -1,4 +1,6 @@
 """League training variant with a single, unchanging opponent."""
+from time import perf_counter
+
 from .stage1_league import budget_choice
 from .stage1_league_train import LeagueTrainer, MatchWindow
 
@@ -21,6 +23,12 @@ class FrozenMainTrainer(LeagueTrainer):
 
     def match_window(self, learner):
         return FrozenMainWindow(self, learner)
+
+    def rollout(self, learner, window):
+        started = perf_counter()
+        result = super().rollout(learner, window)
+        self.rollout_seconds = perf_counter() - started
+        return result
 
     def advance(self, learner):
         # Keep each Exploiter on a single uninterrupted learning curve.

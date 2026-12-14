@@ -70,7 +70,7 @@ python -m ptcg.scripts.stage1_league_meta rank --bundle path/to/extracted --weig
 python -m ptcg.scripts.stage1_frozen_main --config experiment.json --run-dir experiment --device cuda:0
 ```
 
-默认先测起点，之后每 10 次自身 PPO 更新独立评估 256 局。评估交换牌组归属、座位和先后手。胜率严格超过 70% 时冻结当前 Exploiter 版本，用不同种子的 512 局复核。同一版本两次均超过阈值才算复现。默认上限为每个分支 200 次更新。`training.jsonl` 保存逐窗口训练战绩，`evaluation.jsonl` 保存每次独立评估，`progress.json` 保存进展和各分支的首次越线及复核记录。用同一配置加 `--resume` 可续跑。
+默认先测起点，之后每 10 次自身 PPO 更新独立评估 256 局。评估交换牌组归属、座位和先后手。胜率严格超过 70% 时冻结当前 Exploiter 版本，用不同种子的 512 局复核。同一版本两次均超过阈值才算复现。默认上限为每个分支 200 次更新。`training.jsonl` 保存逐窗口训练战绩，`evaluation.jsonl` 保存每次独立评估，`progress.json` 保存进展和各分支的首次越线及复核记录。用同一配置加 `--resume` 可续跑，加 `--only main_exploiter` 可把训练窗口集中给一个分支。
 
 ## 模型、配对和晋升
 
