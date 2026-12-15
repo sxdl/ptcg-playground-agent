@@ -18,7 +18,7 @@ from ptcg.scripts.stage1_v3_data import split_pool
 from ptcg.scripts.stage1_v3_pretrain import SIZES, first_logp
 from ptcg.stage1_eval import EvaluationPolicy, fingerprint
 from ptcg.stage1_growth import inherit
-from ptcg.stage1_league import read_policy, save_checkpoint
+from ptcg.stage1_league import policy_digest, read_policy, save_checkpoint
 from ptcg.stage1_league_config import LeagueConfig
 from ptcg.stage1_league_train import live_main_payload
 from ptcg.stage1_model import CHECKPOINT_FORMAT, StageOneNet
@@ -41,7 +41,9 @@ def load_teacher(league_dir, override=None):
 
 
 def write(path, obj):
-    path.write_text(json.dumps(obj, indent=2, allow_nan=False, default=str) + "\n", encoding="utf-8")
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(obj, indent=2, allow_nan=False, default=str) + "\n", encoding="utf-8")
+    temp.replace(path)
 
 
 @torch.no_grad()
@@ -93,14 +95,9 @@ def training_metrics(log, windows):
                 max_ratio_error=max(r["ppo"]["first_minibatch_ratio_max_abs_error"] for r in rows))
 
 
-def run(args):
-    torch.set_num_threads(1)
+def prepare(args, root):
     payload, source = load_teacher(args.league_dir, args.teacher)
-    if args.device == "cuda" and torch.cuda.device_count() < args.gpus:
-        raise ValueError(f"requested {args.gpus} GPUs, found {torch.cuda.device_count()}")
-    root = args.run_dir.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    print("Experiment directory", root)
     version = f"u{payload['iter']}"
     teacher_path = root / f"main_{version}.pt"
     save_checkpoint(teacher_path, payload)
@@ -132,25 +129,91 @@ def run(args):
         write(root / f"{size}.json", config)
         LeagueConfig.read(root / f"{size}.json")
     print("Verified initial policies", result["initialization"])
+    write(root / "progress.json", result)
+    return result
+
+
+def resume_experiment(root):
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    result = json.loads((root / "progress.json").read_text(encoding="utf-8"))
+    args = argparse.Namespace(**manifest["arguments"])
+    teacher = root / f"main_u{manifest['main_update']}.pt"
+    if (result["main_update"] != manifest["main_update"] or result["teacher_sha256"] != manifest["teacher_sha256"]
+            or fingerprint(teacher) != manifest["teacher_sha256"]):
+        raise ValueError("experiment progress or frozen Main does not match the original manifest")
+    for size in ("large", "deep"):
+        if fingerprint(root / f"{size}-init.pt") != result["initialization"][size]["sha256"]:
+            raise ValueError(f"{size} initialization changed since the original run")
+    print(f"Resuming with frozen Main u{result['main_update']} and original experiment arguments")
+    return args, result
+
+
+def export_completed(root, size, windows, result):
+    # Cluster schedulers may set WORLD_SIZE on the single controller. Read the
+    # saved learner directly without launching a second distributed entry point.
+    checkpoint = root / size / "league_latest.pt"
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    policy = live_main_payload(state)
+    if (state["tick"] != windows or policy["iter"] != windows
+            or state["interactions"] != result["training"][size]["interactions"]
+            or state["config"]["historical"][0]["sha256"] != result["teacher_sha256"]
+            or policy["model_config"] != asdict(SIZES[size])):
+        raise ValueError(f"{checkpoint} does not match the completed {size} run")
+    output = root / f"{size}.pt"
+    if output.exists():
+        existing = read_policy(output)
+        if existing["iter"] != windows or policy_digest(existing) != policy_digest(policy):
+            raise ValueError(f"{output} does not match {checkpoint}")
+    else:
+        save_checkpoint(output, policy)
+    print(f"Verified {size} at window {windows}, policy {output}", flush=True)
+
+
+def run(args):
+    torch.set_num_threads(1)
+    root = (args.resume or args.run_dir).resolve()
+    print("Experiment directory", root)
+    if args.resume:
+        args, result = resume_experiment(root)
+    else:
+        result = None
+    if args.device == "cuda" and torch.cuda.device_count() < args.gpus:
+        raise ValueError(f"requested {args.gpus} GPUs, found {torch.cuda.device_count()}")
+    if result is None:
+        result = prepare(args, root)
+    version = f"u{result['main_update']}"
+    teacher_path = root / f"main_{version}.pt"
+    manifest = root / "manifest.json"
     trainer = "ptcg.scripts.train_stage1_league"
     for size in ("large", "deep"):
         log = root / f"{size}.log"
-        command(log, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
-                f"--nproc-per-node={args.gpus}", "--max-restarts=0", "-m", trainer, "train",
-                "--device", args.device, "--windows", args.windows, "--profile-windows",
-                "--config", root / f"{size}.json", "--run-dir", root / size)
-        result["training"][size] = training_metrics(log, args.windows)
-        write(root / "progress.json", result)
-        command(root / f"{size}-export.log", "-m", trainer, "export", "--run-dir", root / size,
-                "--output", root / f"{size}.pt", "--device", "cpu")
+        if size in result["training"]:
+            print(f"Skipping completed {size} training", flush=True)
+        else:
+            if not log.exists():
+                command(log, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
+                        f"--nproc-per-node={args.gpus}", "--max-restarts=0", "-m", trainer, "train",
+                        "--device", args.device, "--windows", args.windows, "--profile-windows",
+                        "--config", root / f"{size}.json", "--run-dir", root / size)
+            result["training"][size] = training_metrics(log, args.windows)
+            write(root / "progress.json", result)
+        export_completed(root, size, args.windows, result)
 
     deep, large = root / "deep.pt", root / "large.pt"
 
     def evaluate(name, opponent, candidates, seed, *panel):
-        command(root / f"{name}.log", "-m", "ptcg.scripts.stage1_generalist_eval",
-                "--opponent", opponent, "--candidates", *candidates, "--output", root / name,
+        if name in result["evaluation"]:
+            print(f"Skipping completed evaluation {name}")
+            return
+        folder = root / name
+        retry = 0
+        while folder.exists() or folder.with_suffix(".log").exists():
+            retry += 1
+            folder = root / f"{name}-retry-{retry}"
+        command(folder.with_suffix(".log"), "-m", "ptcg.scripts.stage1_generalist_eval",
+                "--opponent", opponent, "--candidates", *candidates, "--output", folder,
                 "--seed", seed, "--device", args.device, "--workers", args.eval_workers, *panel)
-        rows = list(compare(root / name))
+        rows = list(compare(folder))
         for row, path in zip(rows, candidates, strict=True):
             row["model"] = path.stem
             if (row["valid"] + row["invalid"]) // 16 < 10:
@@ -191,7 +254,10 @@ def main():
                         help="read Main from this league's league_latest.pt")
     source.add_argument("--teacher", type=Path, help="explicitly override the live Main with an exported policy")
     p.add_argument("--opponent", type=Path, help="additional frozen opponent evaluated on the full pool")
-    p.add_argument("--run-dir", type=Path, default=Path(datetime.now().strftime("runs/capacity-%Y%m%d-%H%M%S")))
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--run-dir", type=Path, default=Path(datetime.now().strftime("runs/capacity-%Y%m%d-%H%M%S")))
+    output.add_argument("--resume", type=Path, metavar="DIR",
+                        help="reuse the saved settings and completed training stages of an existing pilot")
     p.add_argument("--gpus", type=int, default=8, help="number of local ranks")
     p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--windows", type=int, default=6)

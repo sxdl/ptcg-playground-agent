@@ -21,6 +21,17 @@ bash launch_stage1_20m.sh
 bash launch_stage1_20m.sh --league-dir /path/to/stage1-league --opponent /path/to/iter1010.pt
 ```
 
+## 导出或评估中断后继续
+
+在同一工作目录更新分支，传入原实验目录。将下面的目录名换成对应任务日志中的名称。
+
+```bash
+git pull --ff-only
+bash launch_stage1_20m.sh --resume runs/capacity-20261215-164235
+```
+
+脚本使用原目录的 `manifest.json` 和 `progress.json` 恢复参数，核验冻结的 Main 和两份初始化权重。不会重新读取原联赛的最新 Main。完成训练的模型会直接从各自的 `league_latest.pt` 提取权重，跳过训练，保留原始日志。若上次已完成 large，脚本随后训练 deep 并评估。已完成的评估会跳过，中断的评估会在新的目录重跑。该入口只恢复完整训练阶段，无法续接在某组训练窗口中途发生的中断。
+
 ## 控制变量
 
 | 项目 | deep | large |

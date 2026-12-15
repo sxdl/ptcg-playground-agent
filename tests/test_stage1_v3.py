@@ -1,21 +1,25 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from ptcg.scripts.stage1_ddp_check import _samples
-from ptcg.scripts.stage1_capacity import load_teacher, training_metrics
+from ptcg.scripts.stage1_capacity import export_completed, load_teacher, resume_experiment, training_metrics
 from ptcg.scripts.stage1_generalist_eval import panels
 from ptcg.scripts.stage1_v3_compare import compare
 from ptcg.scripts.stage1_v3_data import EVENTS, split_pool, transitions
-from ptcg.scripts.stage1_v3_pretrain import Dynamics, batch_loss, first_logp
+from ptcg.scripts.stage1_v3_pretrain import Dynamics, SIZES, batch_loss, first_logp
 from ptcg.stage1_encode import VisibleHistory, encode_decision
+from ptcg.stage1_eval import fingerprint
 from ptcg.stage1_growth import inherit
+from ptcg.stage1_league import read_policy
 from ptcg.stage1_league_train import FORMAT
 from ptcg.stage1_model import ModelConfig, StageOneNet
 
@@ -83,6 +87,38 @@ class V3Tests(unittest.TestCase):
             self.assertEqual(stats["peak_allocated_mib"], 20)
             with self.assertRaises(ValueError):
                 training_metrics(log, 3)
+
+    @patch.dict(os.environ, WORLD_SIZE="8", LOCAL_RANK="0", RANK="0")
+    def test_capacity_recovers_completed_training_before_export(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "large").mkdir()
+            (root / "large-export.log").write_text("old failure")
+            (root / "main_u413.pt").write_bytes(b"frozen")
+            sha = fingerprint(root / "main_u413.pt")
+            init = {}
+            for size in ("deep", "large"):
+                path = root / f"{size}-init.pt"
+                path.write_bytes(size.encode())
+                init[size] = dict(sha256=fingerprint(path))
+            metadata = dict(main_update=413, teacher_sha256=sha)
+            (root / "manifest.json").write_text(json.dumps(dict(metadata, arguments=dict(windows=6))))
+            (root / "progress.json").write_text(json.dumps(dict(metadata, initialization=init,
+                                                                  training=dict(large=dict(interactions=96)))))
+            args, result = resume_experiment(root)
+            state = dict(format=FORMAT, tick=6, interactions=96, model_config=asdict(SIZES["large"]),
+                         history_events=128, learners=dict(main=dict(updates=6, model={"w": torch.tensor([3.])})),
+                         config=dict(learners=[dict(id="main", role="main")], historical=[dict(sha256=sha)]))
+            torch.save(state, root / "large" / "league_latest.pt")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                export_completed(root, "large", 7, result)
+            for _ in range(2):
+                export_completed(root, "large", args.windows, result)
+            self.assertEqual(read_policy(root / "large.pt")["model"]["w"].item(), 3.)
+            self.assertEqual((root / "large-export.log").read_text(), "old failure")
+            (root / "main_u413.pt").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "frozen Main"):
+                resume_experiment(root)
 
     def test_growth_preserves_policy_value_and_all_card_slots(self):
         teacher = StageOneNet(self.cfg).eval()
