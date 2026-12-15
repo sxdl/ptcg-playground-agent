@@ -4,6 +4,7 @@ from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 import json
 import os
+import time
 from pathlib import Path
 
 
@@ -59,8 +60,21 @@ def train_league(args, device, world):
             start_session(deck_log, league.tick, pool)
         if not args.resume:
             league.save()
+        profile = getattr(args, "profile_windows", False)
+        profile_cuda = profile and torch.device(device).type == "cuda"
         for index in range(args.windows):
+            if profile_cuda:
+                torch.cuda.synchronize(device)
+                torch.cuda.reset_peak_memory_stats(device)
+            started = time.perf_counter()
             update = league.update()
+            if profile:
+                if profile_cuda:
+                    torch.cuda.synchronize(device)
+                peak = torch.cuda.max_memory_allocated(device) / 2**20 if profile_cuda else 0.
+                local = (time.perf_counter() - started, peak)
+                metrics = parallel.gather(local) if parallel else [local]
+                update.update(seconds=max(m[0] for m in metrics), peak_allocated_mib=max(m[1] for m in metrics))
             if league.rank == 0:
                 append_record(deck_log, league.last_deck_metrics)
                 print(json.dumps(update, allow_nan=False), flush=True)
@@ -88,6 +102,7 @@ def main():
     train.add_argument("--resume", action="store_true")
     train.add_argument("--windows", type=int, required=True, help="number of additional rollout windows")
     train.add_argument("--save-every", type=int, default=10)
+    train.add_argument("--profile-windows", action="store_true", help="log slowest rank time and max CUDA allocation")
     train.add_argument("--opponent-cache-size", type=int, help="frozen policies per rank, including on resume")
     train.add_argument("--deck-sampling", choices=("uniform", "archetype", "matches"),
                        help="override both deck sampling modes when resuming")

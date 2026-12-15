@@ -48,6 +48,8 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## 训练命令
 
+在单机八卡上运行 `bash launch_stage1_20m.sh` 可比较从同一个 u400 扩容的 293 万和 1962 万参数策略，详见[快速实验说明](docs/stage1-capacity.md)。
+
 Stage One V3 的[单卡实验结果与架构建议](docs/stage1-v3-results.md)和[复现步骤与八卡入口](docs/stage1-v3.md)覆盖通用策略扩容、动作后果预测及双席 PPO。
 
 Stage One V2 联赛训练的配置、运行命令和评估流程见 [Stage One V2 League Training](docs/stage1-league.md)。

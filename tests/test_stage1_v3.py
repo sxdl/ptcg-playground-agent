@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from ptcg.scripts.stage1_ddp_check import _samples
+from ptcg.scripts.stage1_capacity import training_metrics
 from ptcg.scripts.stage1_generalist_eval import panels
 from ptcg.scripts.stage1_v3_compare import compare
 from ptcg.scripts.stage1_v3_data import EVENTS, split_pool, transitions
@@ -21,6 +22,44 @@ from ptcg.stage1_model import ModelConfig, StageOneNet
 class V3Tests(unittest.TestCase):
     def setUp(self):
         self.cfg = ModelConfig(1, 32, 4, 64, 8)
+
+    def test_widen_preserves_trained_affine_norms_and_attention(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(11)
+            teacher = StageOneNet(self.cfg).eval()
+            with torch.no_grad():
+                for name, param in teacher.named_parameters():
+                    if "norm" in name or "bias" in name or "stop_head" in name:
+                        param.add_(torch.randn_like(param) * .15)
+            cfg = replace(self.cfg, hidden_dim=80, layers=2, ffn_dim=112, card_embedding_dim=16)
+            wide = inherit(teacher, StageOneNet(cfg)).eval()
+            batch = teacher.collate(_samples(teacher, "cpu"))
+            for name in ("token_cards", "opt_cards"):
+                batch[name].random_(1, 100)
+            expected, actual = teacher(batch), wide(batch)
+            for a, b in zip(expected, actual, strict=True):
+                torch.testing.assert_close(a, b, atol=2e-4, rtol=2e-5)
+            actual[0].sum().backward()
+            first, last = wide.encoder.layers
+            grad = first.self_attn.in_proj_weight.grad.view(3, 4, 20, 80)
+            self.assertGreater(grad[1, :, 8:].abs().sum().item(), 0.)
+            self.assertGreater(last.linear2.weight.grad.abs().sum().item(), 0.)
+            with self.assertRaises(ValueError):
+                inherit(teacher, StageOneNet(replace(cfg, attention_heads=8)))
+
+    def test_capacity_summary_checks_complete_windows(self):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "large.log"
+            ppo = dict(approximate_kl=.002, clip_fraction=.1, first_minibatch_ratio_max_abs_error=1e-5)
+            rows = [dict(window=i, ppo=ppo, seconds=2., peak_allocated_mib=i * 10,
+                         transitions_by_rank=[10, 20], terminal_games=1, interactions=i * 40)
+                    for i in (1, 2)]
+            log.write_text("startup\n" + "\n".join(map(json.dumps, rows)))
+            stats = training_metrics(log, 2)
+            self.assertEqual(stats["samples_per_second"], 15.)
+            self.assertEqual(stats["peak_allocated_mib"], 20)
+            with self.assertRaises(ValueError):
+                training_metrics(log, 3)
 
     def test_growth_preserves_policy_value_and_all_card_slots(self):
         teacher = StageOneNet(self.cfg).eval()
