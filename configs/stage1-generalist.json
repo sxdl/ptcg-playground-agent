@@ -1,0 +1,24 @@
+{
+  "learners": [
+    {"id": "main", "role": "main", "share": 1.0, "checkpoint": "../runs/stage1/main_u400.pt"}
+  ],
+  "historical": [
+    {"id": "u400", "checkpoint": "../runs/stage1/main_u400.pt"}
+  ],
+  "deck_mode": "pool",
+  "test_decks": "stage1-league-test-decks.json",
+  "sampling": {"learner_sampling": "archetype", "opponent_sampling": "archetype"},
+  "train_both_seats": true,
+  "mirror_probability": 0.5,
+  "main_self_play": 0.75,
+  "main_historical": 0.25,
+  "main_snapshot_every": 25,
+  "publish_every": 10,
+  "seed": 4002026,
+  "workers": 32,
+  "interactions_per_update": 16384,
+  "torch_threads": 1,
+  "lr": 0.00001,
+  "epochs": 1,
+  "minibatch": 128
+}

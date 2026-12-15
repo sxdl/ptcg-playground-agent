@@ -48,6 +48,8 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## 训练命令
 
+Stage One V3 的[单卡实验结果与架构建议](docs/stage1-v3-results.md)和[复现步骤与八卡入口](docs/stage1-v3.md)覆盖通用策略扩容、动作后果预测及双席 PPO。
+
 Stage One V2 联赛训练的配置、运行命令和评估流程见 [Stage One V2 League Training](docs/stage1-league.md)。
 
 Stage 1 默认使用共享策略 PPO。训练双方按当前座位的可见观测行动，策略接收完整的己方构筑、公开场面和事件历史。可变数量多选按有序条件概率采样。终局使用胜负和奖励，决策上限使用后继状态价值。

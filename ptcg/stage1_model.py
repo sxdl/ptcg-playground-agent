@@ -57,7 +57,7 @@ class StageOneNet(nn.Module):
                 + self.region_emb(region) + self.target_emb(target) + self.player_emb(side)
                 + positional * (position > 0).unsqueeze(-1))
 
-    def forward(self, batch):
+    def forward(self, batch, *, return_features=False):
         state = self._embed(batch, "token", self.tok_proj)
         state = torch.cat((state[:, :1] + self.glob_proj(batch["global"]).unsqueeze(1), state[:, 1:]), dim=1)
         options = self._embed(batch, "opt", self.opt_proj)
@@ -66,7 +66,10 @@ class StageOneNet(nn.Module):
         global_state = encoded[:, 0]
         logits = (global_state.unsqueeze(1) * encoded[:, state.shape[1]:]).sum(-1) / self.config.hidden_dim ** 0.5
         value = self.value_head(global_state).tanh().squeeze(-1)
-        return torch.cat((logits, self.stop_head(global_state)), dim=1), value
+        outputs = torch.cat((logits, self.stop_head(global_state)), dim=1), value
+        if return_features:
+            return (*outputs, global_state, encoded[:, state.shape[1]:])
+        return outputs
 
     @classmethod
     def collate(cls, samples):

@@ -82,7 +82,7 @@ class RolloutCollector:
     WORKER_TIMEOUT = 120.0
 
     def __init__(self, n_workers, max_decisions, seed, sampler, history_events=128, opponents=None, profile=False,
-                 *, rank=0, world=1, per_seat_history=False, capture_replay=False):
+                 *, rank=0, world=1, per_seat_history=False, capture_replay=False, mirror_probability=0.0):
         self.ctx = mp.get_context("spawn")
         self.rng = random.Random(seed)
         self.action_rng = np.random.default_rng(seed)
@@ -90,6 +90,7 @@ class RolloutCollector:
         self.history_events = history_events
         self.per_seat_history = per_seat_history
         self.capture_replay = capture_replay
+        self.mirror_probability = mirror_probability
         self.opponents = opponents
         self.profile = profile
         self.next_gid, self.gid_stride = rank, world
@@ -161,7 +162,10 @@ class RolloutCollector:
                 opponent = (self.opponents.choose(getattr(self, "match_rng", self.rng))
                             if self.opponents is not None else None)
                 learner = self.rng.randrange(2)
-                pair = [self.sampler.draw(self.rng, learner == seat) for seat in range(2)]
+                if self.mirror_probability and self.rng.random() < self.mirror_probability:
+                    pair = [self.sampler.draw(self.rng, True)] * 2
+                else:
+                    pair = [self.sampler.draw(self.rng, learner == seat) for seat in range(2)]
                 self.slots[i].update(gid=self.next_gid, decisions=0, opponent=opponent, learner=learner,
                                      deck_ids=tuple(deck["id"] for deck in pair))
                 self.next_gid += self.gid_stride
@@ -188,7 +192,7 @@ class RolloutCollector:
             slot["request"] = None
 
     def collect(self, net, device, target_samples, *, interaction_budget=None, replay_sink=None,
-                batch_opponent_values=False):
+                batch_opponent_values=False, self_play_id=None):
         samples, finishes, tails = [], [], {}
         self.diagnostics = dict(worker_wait_seconds=0.0, worker_commands=0, worker_exchange_failures=0, deck_rejections=0)
         tokens = TokenProfile() if self.profile else None
@@ -205,7 +209,11 @@ class RolloutCollector:
             groups = {}
             for i in indices:
                 slot = self.slots[i]
-                key = slot["opponent"] if slot["learner"] != slot["request"]["seat"] else None
+                # This window's self-play snapshot equals net until the PPO update.
+                # Only the exact self-play ID may contribute a second seat.
+                key = slot["opponent"]
+                if key == self_play_id or slot["learner"] == slot["request"]["seat"]:
+                    key = None
                 groups.setdefault(key, []).append(i)
             inferences, on_policy = {}, set(groups.get(None, ()))
             opponent_values = {}
@@ -248,8 +256,9 @@ class RolloutCollector:
                 before = slot["request"]
                 action, value, logp, ent, ent_steps = inferences[i]
                 deck_ids = slot["deck_ids"]
-                learner_decks = deck_ids if slot["opponent"] is None else (deck_ids[slot["learner"]],)
-                context = dict(gid=gid, historical_opponent=slot["opponent"] is not None, deck_ids=deck_ids,
+                both = slot["opponent"] is None or slot["opponent"] == self_play_id
+                learner_decks = deck_ids if both else (deck_ids[slot["learner"]],)
+                context = dict(gid=gid, historical_opponent=not both, deck_ids=deck_ids,
                                learner_decks=learner_decks, learner=slot["learner"])
                 if interaction_budget is not None:
                     context["opponent_id"] = slot["opponent"]

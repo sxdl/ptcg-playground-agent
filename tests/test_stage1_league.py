@@ -156,6 +156,34 @@ class MatchmakingTests(unittest.TestCase):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_main_only_collects_both_seats_and_resumes(self):
+        cfg = config(learners=DEFAULT_LEARNERS[:1], main_self_play=1, main_historical=0,
+                     mirror_probability=1, train_both_seats=True, max_decisions=1000)
+        cfg.validate()
+        with tempfile.TemporaryDirectory() as directory:
+            with LeagueTrainer(directory, "cpu", cfg) as league:
+                update = league.update()
+                self.assertEqual(update["transitions_by_rank"], [cfg.interactions_per_update])
+                self.assertIsNone(league.main_exploiter)
+                league.save()
+            with LeagueTrainer(directory, "cpu", cfg, resume=True) as league:
+                self.assertEqual(league.main.transitions, cfg.interactions_per_update)
+                self.assertEqual(league.select_learner(), league.main)
+                league.main.buffer = RolloutRows([])
+                window = MatchWindow(league, league.main)
+                games = [dict(learner=0, deck_ids=("a", "b"), result=1, terminated=True,
+                              opponent_id=op.id) for op in (window.self_play, window.latest)]
+                terminal, *_ = league.summarize_rollout(league.main, window, games)
+                self.assertEqual(terminal, 2)
+                self.assertEqual(league.last_deck_metrics["decks"]["b"]["wins"], 1)
+                self.assertEqual(league.last_deck_metrics["decks"]["a"]["losses"], 2)
+
+    def test_generalist_validation(self):
+        for cfg in (config(mirror_probability=1.1), config(train_both_seats="false"),
+                    config(learners=DEFAULT_LEARNERS[1:])):
+            with self.assertRaises(ValueError):
+                cfg.validate()
+
     def test_deck_metrics_use_learner_seat_and_exclude_incomplete_games(self):
         with tempfile.TemporaryDirectory() as directory, LeagueTrainer(directory, "cpu", config()) as league:
             learner = league.main
@@ -206,7 +234,7 @@ class TrainerTests(unittest.TestCase):
             self.assertEqual(recent[0]["score_rate"], 0.25)
 
     def test_rollout_batches_critic_values_across_frozen_opponents(self):
-        def collect(batch, widths=(4, 4, 4, 4)):
+        def collect(batch, widths=(4, 4, 4, 4), self_play_id=None):
             collector = RolloutCollector.__new__(RolloutCollector)
             collector.offset, collector.profile = 0, False
             collector.action_rng = np.random.default_rng(17)
@@ -230,7 +258,7 @@ class TrainerTests(unittest.TestCase):
             model = SimpleNamespace(infer=infer)
             collector.opponents = SimpleNamespace(get=lambda _: model)
             rows, finishes, bootstrap = collector.collect(model, "cpu", 4, interaction_budget=4,
-                                                           batch_opponent_values=batch)
+                                                           batch_opponent_values=batch, self_play_id=self_play_id)
             return critic_batches, rows, finishes, bootstrap
 
         separate, *baseline = collect(False)
@@ -243,6 +271,9 @@ class TrainerTests(unittest.TestCase):
         self.assertEqual([row["action"] for row in rows if row["on_policy"]], [[1]])
         uneven = (4, 4, 80, 4)
         self.assertEqual(collect(True, uneven), collect(False, uneven))
+        _, rows, finishes, _ = collect(True, self_play_id="a")
+        self.assertEqual([row["action"] for row in rows if row["on_policy"]], [[0], [1], [3]])
+        self.assertEqual([len(f["learner_decks"]) for f in finishes], [2, 1, 1, 2])
 
     def test_production_history_manifest_uses_numbered_archives(self):
         root = Path(__file__).resolve().parents[1]

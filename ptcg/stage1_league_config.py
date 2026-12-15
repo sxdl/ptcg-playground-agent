@@ -42,6 +42,7 @@ class LeagueConfig:
     round_robin: str | None = None
     test_decks: str | None = None
     deck_sources: tuple = ()
+    excluded_families: tuple = ()
     deck_mode: str = "pool"
     history_events: int | None = None
     seed: int = 0
@@ -56,6 +57,8 @@ class LeagueConfig:
     weight_decay: float = 1e-4
     cache_size: int = 4
     main_self_play: float = 0.35
+    train_both_seats: bool = False
+    mirror_probability: float = 0.0
     main_historical: float = 0.50
     verification_strong: float = 0.5
     verification_forgotten: float = 0.7
@@ -80,9 +83,12 @@ class LeagueConfig:
 
     def validate(self):
         roles = [learner.role for learner in self.learners]
-        if (roles.count(MAIN) != 1 or roles.count(MAIN_EXPLOITER) != 1 or not roles.count(LEAGUE_EXPLOITER)
+        if roles != [MAIN] and (
+                roles.count(MAIN) != 1 or roles.count(MAIN_EXPLOITER) != 1 or not roles.count(LEAGUE_EXPLOITER)
                 or any(role not in (MAIN, MAIN_EXPLOITER, LEAGUE_EXPLOITER) for role in roles)):
-            raise ValueError("configure one Main, one Main Exploiter, and at least one League Exploiter")
+            raise ValueError("configure Main alone or Main, one Main Exploiter and at least one League Exploiter")
+        if type(self.train_both_seats) is not bool or not 0 <= self.mirror_probability <= 1:
+            raise ValueError("train_both_seats must be boolean and mirror_probability must be in [0, 1]")
         ids = [learner.id for learner in self.learners]
         if len(ids) != len(set(ids)) or any(not token or ":" in token for token in ids):
             raise ValueError("learner IDs must be unique, nonempty, and contain no colon")
@@ -120,6 +126,8 @@ class LeagueConfig:
             raise ValueError("smoothing and weight_decay must be finite and nonnegative")
         if self.deck_mode not in {"pool", "sample", "ladder", "random"}:
             raise ValueError(f"unknown deck mode {self.deck_mode}")
+        if self.excluded_families and self.deck_mode != "pool":
+            raise ValueError("family exclusions require a fixed pool")
         sampling = self.sampling
         if (sampling.learner_sampling not in {"uniform", "archetype", "matches", "entropy"}
                 or sampling.opponent_sampling not in {"uniform", "archetype", "matches"}
@@ -167,7 +175,7 @@ class LeagueConfig:
                         row["checkpoint"] = resolve(row["checkpoint"])
         if "learners" in raw:
             raw["learners"] = tuple(LearnerConfig(**row) for row in raw["learners"])
-        for key in ("historical", "held_out", "deck_sources"):
+        for key in ("historical", "held_out", "deck_sources", "excluded_families"):
             if key in raw:
                 raw[key] = tuple(raw[key])
         for key, config_type in (("model", ModelConfig), ("ppo", PPOConfig), ("sampling", SamplingConfig)):

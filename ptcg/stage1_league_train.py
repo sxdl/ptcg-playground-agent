@@ -150,9 +150,10 @@ class LeagueTrainer:
             state = torch.load(self.checkpoint, map_location="cpu", weights_only=True)
             if state.get("format") != FORMAT:
                 raise ValueError(f"unsupported league checkpoint {self.checkpoint}")
-            if config is not None and asdict(config) != state["config"]:
+            saved_config = LeagueConfig.from_dict(state["config"])
+            if config is not None and config != saved_config:
                 raise ValueError("resume requires the original league configuration")
-            config = LeagueConfig.from_dict(state["config"])
+            config = saved_config
             if deck_sampling is not None:
                 sampling = replace(config.sampling, learner_sampling=deck_sampling, opponent_sampling=deck_sampling)
                 config = replace(config, sampling=sampling)
@@ -194,6 +195,11 @@ class LeagueTrainer:
                                    else source["history_events"] if source else 128)
             self.pool = load_stage1_training_pool(config.deck_mode, [Path(path) for path in config.deck_sources],
                                                  include_metadata=True)
+            if config.excluded_families:
+                exclude = set(config.excluded_families)
+                if exclude - {d["archetype"] for d in self.pool}:
+                    raise ValueError("unknown excluded deck family")
+                self.pool = [d for d in self.pool if d["archetype"] not in exclude]
             if not self.pool or max(card for deck in self.pool for card in deck["cards"]) >= self.model_config.num_cards:
                 raise ValueError("training deck pool is empty or exceeds the policy vocabulary")
             self.test_decks = self.load_test_decks()
@@ -203,7 +209,7 @@ class LeagueTrainer:
             for spec, seed in zip(config.learners, seeds)
         ]
         self.main = next(learner for learner in self.learners if learner.role == MAIN)
-        self.main_exploiter = next(learner for learner in self.learners if learner.role == MAIN_EXPLOITER)
+        self.main_exploiter = next((learner for learner in self.learners if learner.role == MAIN_EXPLOITER), None)
         total = sum(spec.share for spec in config.learners)
         self.shares = {spec.id: spec.share / total for spec in config.learners}
         if state:
@@ -361,7 +367,8 @@ class LeagueTrainer:
         if self.collector is None:
             self.collector = RolloutCollector(self.workers, config.max_decisions, 0, learner.sampler,
                                               self.history_events, rank=self.rank, world=self.world, per_seat_history=True,
-                                              capture_replay=config.rollout_replays)
+                                              capture_replay=config.rollout_replays,
+                                              mirror_probability=config.mirror_probability)
         collector = self.collector
         collector.discard_games()
         collector.rng = learner.deck_rng
@@ -378,7 +385,8 @@ class LeagueTrainer:
 
         samples, finishes, bootstrap = collector.collect(
             learner.net, self.device, self.budget, interaction_budget=self.budget,
-            replay_sink=replay_sink if config.rollout_replays else None, batch_opponent_values=True)
+            replay_sink=replay_sink if config.rollout_replays else None, batch_opponent_values=True,
+            self_play_id=window.self_play.id if config.train_both_seats else None)
         collector.discard_games()
         collector.opponents = None
         learner.next_gid, learner.offset = collector.next_gid, collector.offset
@@ -392,16 +400,18 @@ class LeagueTrainer:
         deck_outcomes = defaultdict(Counter)
         terminals = 0
         for finish in finishes:
-            seat = finish["learner"]
-            deck = finish["deck_ids"][seat]
-            if not finish["terminated"]:
-                deck_outcomes[deck]["incomplete_games"] += 1
-            else:
-                terminals += 1
+            self_play = finish["opponent_id"] == window.self_play.id
+            seats = (0, 1) if self_play and self.config.train_both_seats else (finish["learner"],)
+            terminals += int(finish["terminated"])
+            for seat in seats:
+                deck = finish["deck_ids"][seat]
+                if not finish["terminated"]:
+                    deck_outcomes[deck]["incomplete_games"] += 1
+                    continue
                 outcome = score(finish["result"], seat)
                 label = {1: "wins", 0.5: "draws", 0: "losses"}[outcome]
                 deck_outcomes[deck][label] += 1
-                if finish["opponent_id"] != window.self_play.id:
+                if not self_play:
                     entry = totals[finish["opponent_id"]]
                     entry[0] += outcome
                     entry[1] += 1
@@ -675,10 +685,13 @@ class LeagueTrainer:
             observed = [row["win_rate"] for row in history if row["win_rate"] is not None]
             forgetting[key] = dict(points=history, peak_drop=max(observed) - current if current is not None else None)
         exploiter = self.main_exploiter
-        challenger = exploiter.version()
-        main_match = evaluate_pair(self.frozen_live(exploiter), main, self.test_decks, games=games,
-                                   seed=self.config.eval_seed, max_decisions=self.config.max_decisions,
-                                   replay_sink=self.replay_sink(replay_tmp, challenger, version))
+        main_match = None
+        if exploiter is not None:
+            challenger = exploiter.version()
+            main_match = evaluate_pair(self.frozen_live(exploiter), main, self.test_decks, games=games,
+                                       seed=self.config.eval_seed, max_decisions=self.config.max_decisions,
+                                       replay_sink=self.replay_sink(replay_tmp, challenger, version))
+            main_match.update(candidate=challenger.id, opponent=version.id)
         empirical = None
         if round_robin:
             evaluation = Payoff()
@@ -694,7 +707,7 @@ class LeagueTrainer:
         report = dict(window=self.tick, main_update=self.main.updates, candidate=version.id, tests=tests,
                       games_per_matchup=games, average_win_rate=float(np.mean(rates)) if rates else None,
                       minimum_win_rate=min(rates) if rates else None, forgetting=forgetting,
-                      main_exploiter_vs_main=dict(main_match, candidate=challenger.id, opponent=version.id),
+                      main_exploiter_vs_main=main_match,
                       imported_matrix=matrix_report(self.fixed_history, self.payoff),
                       training_matrix=training_matrix, test_matrix=empirical,
                       interactions=self.interactions, qualification_interactions=self.qualification_interactions,

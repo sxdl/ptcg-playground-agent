@@ -6,17 +6,17 @@ import json
 import os
 from pathlib import Path
 
-import torch
-
-from ptcg.decks import save_deck_snapshot
-from ptcg.stage1_league import run_writer, save_checkpoint
-from ptcg.stage1_league_config import LeagueConfig
-from ptcg.stage1_league_deck_log import FILENAME, append_record, export_standings, start_session
-from ptcg.stage1_league_ddp import LeagueDDP
-from ptcg.stage1_league_train import LeagueTrainer
-
 
 def train_league(args, device, world):
+    # Spawned engine workers import the entry point. Avoid loading PyTorch in each.
+    import torch
+    from ptcg.decks import save_deck_snapshot
+    from ptcg.stage1_league import run_writer
+    from ptcg.stage1_league_config import LeagueConfig
+    from ptcg.stage1_league_deck_log import FILENAME, append_record, start_session
+    from ptcg.stage1_league_ddp import LeagueDDP
+    from ptcg.stage1_league_train import LeagueTrainer
+
     config = LeagueConfig.read(args.config) if args.config else None
     with ExitStack() as stack:
         parallel = None
@@ -48,6 +48,8 @@ def train_league(args, device, world):
         if league.rank == 0:
             print(json.dumps(dict(event="league_runtime", opponent_cache_size=league.store.cache_size,
                                   ranks=league.world, start_window=league.tick,
+                                  train_both_seats=league.config.train_both_seats,
+                                  mirror_probability=league.config.mirror_probability,
                                   learner_sampling=league.config.sampling.learner_sampling,
                                   opponent_sampling=league.config.sampling.opponent_sampling)), flush=True)
             deck_log = stack.enter_context((args.run_dir / FILENAME).open("a+b"))
@@ -74,6 +76,11 @@ def train_league(args, device, world):
 
 
 def main():
+    import torch
+    from ptcg.stage1_league import run_writer, save_checkpoint
+    from ptcg.stage1_league_deck_log import FILENAME, export_standings
+    from ptcg.stage1_league_train import LeagueTrainer
+
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     train = subparsers.add_parser("train")
