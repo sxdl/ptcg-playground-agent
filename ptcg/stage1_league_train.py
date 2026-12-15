@@ -30,6 +30,18 @@ from .stage1_sampling import DeckSampler
 FORMAT = "stage1-league-v2"
 
 
+def live_main_payload(state):
+    """Extract Main as of the last saved window, even between publications."""
+    if state.get("format") != FORMAT:
+        raise ValueError("expected a Stage One League V2 checkpoint")
+    ids = [spec["id"] for spec in state["config"]["learners"] if spec["role"] == MAIN]
+    if len(ids) != 1 or ids[0] not in state["learners"]:
+        raise ValueError("league checkpoint must contain exactly one Main learner")
+    main = state["learners"][ids[0]]
+    return dict(format=CHECKPOINT_FORMAT, model_config=state["model_config"], model=main["model"],
+                history_events=state["history_events"], iter=main["updates"])
+
+
 class Learner:
     def __init__(self, spec, config, model_config, history_events, pool, device, seed):
         self.id, self.role, self.spec = spec.id, spec.role, spec

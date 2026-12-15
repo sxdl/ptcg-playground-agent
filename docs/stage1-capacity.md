@@ -5,24 +5,20 @@
 ## 在 Linux 训练机启动
 
 ```bash
-git fetch origin exp/stage1-v3-20m
+git fetch origin
 git switch exp/stage1-v3-20m
+git pull --ff-only
 bash launch_stage1_20m.sh
 ```
 
 用单机 8 张可见的 CUDA 卡，和原联赛一样使用 uv、torchrun 和 NCCL。如果已有装好 PyTorch 的环境，可以使用 `V3_PYTHON=/path/to/python bash launch_stage1_20m.sh`。默认使用 128 个引擎 worker，主机 CPU 紧张时可传 `--workers-per-rank 8`。每个进程都应能访问同一份临时目录。
 
-只需一份 u400。权重保存在 Git 之外，脚本依次查找以下路径，并按模型张量和编码配置的摘要验证，允许同一策略重新导出。
+默认读取 `runs/stage1-league/league_latest.pt`。脚本按角色找到 Main，读取该断点内的实际权重和更新次数，包含上次发布之后已保存的更新。无需导出、上传权重或准备历史快照目录。脚本只读原联赛，在实验目录内固定一份 `main_u{更新次数}.pt`，供两组初始化、训练和评估共用。启动日志显示源路径、联赛窗口与 Main 更新次数，`manifest.json` 另存权重文件的 SHA-256。
 
-- `runs/v3-init/main_u400.pt`
-- `runs/stage1/main_u400.pt`
-- `main_u400.pt`
-- `runs/stage1-league/policies/3d73f372fc81ea8acc0435cce66743e8401c1346847bfc4ff3a1b20d40e7270f.pt`
-
-如果权重在其他位置，直接指定文件。第二个评估对手可选。
+若原联赛使用了自定义目录，沿用原来的 `LEAGUE_RUN_DIR` 或传 `--league-dir`。缺少联赛断点时会报错。仅在需要复现指定旧版本时传 `--teacher` 覆盖默认来源。第二个评估对手可选。
 
 ```bash
-bash launch_stage1_20m.sh --teacher /path/to/main_u400.pt --opponent /path/to/iter1010.pt
+bash launch_stage1_20m.sh --league-dir /path/to/stage1-league --opponent /path/to/iter1010.pt
 ```
 
 ## 控制变量
@@ -36,9 +32,9 @@ bash launch_stage1_20m.sh --teacher /path/to/main_u400.pt --opponent /path/to/it
 | FFN | 1024 | 2048 |
 | 卡牌嵌入 | 64 | 128 |
 
-两组从同一 u400 独立初始化，先跑 large，再跑 deep。扩宽时用正交映射保持向量夹角和均值方向，调整残差幅度与每头的注意力缩放，把旧 LayerNorm 的仿射变换合入下一层投影。新增残差分支输出从零开始。固定 LayerNorm epsilon 及浮点计算会造成微小误差。两个模型都在训练前验证合法首选概率和价值输出。
+两组从同一份 Main 独立初始化，先跑 large，再跑 deep。扩宽时用正交映射保持向量夹角和均值方向，调整残差幅度与每头的注意力缩放，把旧 LayerNorm 的仿射变换合入下一层投影。新增残差分支输出从零开始。固定 LayerNorm epsilon 及浮点计算会造成微小误差。两个模型都在训练前验证合法首选概率和价值输出。
 
-默认均使用 6 窗 × 8 卡 × 每卡 4,096 次引擎请求，共 196,608 次请求每组。全局 minibatch 为 256，每卡 32，FP32，单 epoch，学习率 5×10⁻⁶。主策略双席自博弈占 75%，冻结 u400 占 25%，50% 概率强制镜像，按家族采样。无 exploiter、离线蒸馏或辅助损失。按固定种子从 122 个家族中保留 24 个，另外 98 个用于本轮 PPO。u400 过去可能已见过这些家族。
+默认均使用 6 窗 × 8 卡 × 每卡 4,096 次引擎请求，共 196,608 次请求每组。全局 minibatch 为 256，每卡 32，FP32，单 epoch，学习率 5×10⁻⁶。主策略双席自博弈占 75%，冻结 Main 占 25%，50% 概率强制镜像，按家族采样。无 exploiter、离线蒸馏或辅助损失。按固定种子从 122 个家族中保留 24 个，另外 98 个用于本轮 PPO。原 Main 过去可能已见过这些家族。
 
 快速检查用以下命令。缩小对战面板的结果只用于检查流程。
 
@@ -50,7 +46,7 @@ bash launch_stage1_20m.sh --windows 1 --interactions-per-rank 512 --pairs 2
 
 默认输出目录为 `runs/capacity-年月日-时分秒/`，也可用 `--run-dir` 指定新目录。程序在终端输出汇总并写入 `summary.json`。两组的初始和最终权重、配置、逐窗日志、训练断点、评估明细均保存在该目录中。`progress.json` 在各阶段完成时更新。
 
-- `u400` 中的 00 和 01 分别是 deep 和 large 对冻结 u400 的得分，查看 01 的 `delta` 和 `delta_ci95`。两者对同批构筑各打 192 局。
+- `u{更新次数}` 中的 00 和 01 分别是 deep 和 large 对冻结 Main 的得分，查看 01 的 `delta` 和 `delta_ci95`。两者对同批构筑各打 192 局。
 - `head_to_head` 是 large 直接对 deep 的 192 局，查看 `rate` 和 `ci95`。两个评估面板使用不同构筑抽样种子，镜像和跨卡组各半。额外对手在全池随机抽取 48 个家族，每个模型打 384 局。
 - 得分为胜 1、和 0.5、负 0，单列无效局数。按家族对整体重采样，区间只描述该组构筑的波动。引擎洗牌未逐局固定。若少于 10 对家族，汇总不报区间。
 - `samples_per_second` 为所有卡的有效 PPO 样本总数除以逐窗用时总和，含采集和更新，不计启动、存盘或评估。`peak_allocated_mib` 是各卡 PyTorch 峰值分配的最大值，不含驱动等全部显存开销。

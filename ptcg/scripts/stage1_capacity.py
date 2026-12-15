@@ -4,6 +4,7 @@ from dataclasses import asdict
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,25 +18,26 @@ from ptcg.scripts.stage1_v3_data import split_pool
 from ptcg.scripts.stage1_v3_pretrain import SIZES, first_logp
 from ptcg.stage1_eval import EvaluationPolicy, fingerprint
 from ptcg.stage1_growth import inherit
-from ptcg.stage1_league import policy_digest, read_policy, save_checkpoint
+from ptcg.stage1_league import read_policy, save_checkpoint
 from ptcg.stage1_league_config import LeagueConfig
+from ptcg.stage1_league_train import live_main_payload
 from ptcg.stage1_model import CHECKPOINT_FORMAT, StageOneNet
 
 
-# Hash the actual tensors and encoder settings, allowing re-exported u400 files.
-U400 = "3d73f372fc81ea8acc0435cce66743e8401c1346847bfc4ff3a1b20d40e7270f"
 TEMPLATE = Path("configs/stage1-v3-8gpu.json")
 
 
-def find_teacher(path):
-    choices = [path] if path else [
-        Path("runs/v3-init/main_u400.pt"), Path("runs/stage1/main_u400.pt"),
-        Path("main_u400.pt"), Path(f"runs/stage1-league/policies/{U400}.pt")]
-    for candidate in choices:
-        if candidate.is_file() and policy_digest(read_policy(candidate)) == U400:
-            return candidate.resolve()
-    raise ValueError("Missing or mismatched u400. Pass --teacher /path/to/main_u400.pt "
-                     f"(expected policy digest {U400}). Tried {', '.join(map(str, choices))}")
+def load_teacher(league_dir, override=None):
+    if override is not None:
+        return read_policy(override), dict(path=override.resolve(), kind="export")
+    path = league_dir.resolve() / "league_latest.pt"
+    if not path.is_file():
+        raise FileNotFoundError(f"Stage One league checkpoint missing at {path}. "
+                                "Set LEAGUE_RUN_DIR to the original league run directory.")
+    # Read a single file generation even if League atomically replaces it during startup.
+    with path.open("rb") as stream:
+        state = torch.load(stream, map_location="cpu", weights_only=True)
+    return live_main_payload(state), dict(path=path, kind="league", window=state["tick"])
 
 
 def write(path, obj):
@@ -93,9 +95,17 @@ def training_metrics(log, windows):
 
 def run(args):
     torch.set_num_threads(1)
-    teacher_path = find_teacher(args.teacher)
+    payload, source = load_teacher(args.league_dir, args.teacher)
     if args.device == "cuda" and torch.cuda.device_count() < args.gpus:
         raise ValueError(f"requested {args.gpus} GPUs, found {torch.cuda.device_count()}")
+    root = args.run_dir.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    print("Experiment directory", root)
+    version = f"u{payload['iter']}"
+    teacher_path = root / f"main_{version}.pt"
+    save_checkpoint(teacher_path, payload)
+    sha = fingerprint(teacher_path)
+    print(f"Frozen Main {version} from {source['path']} (league window {source.get('window', 'n/a')})")
     teacher = EvaluationPolicy.load(teacher_path, "cpu")
     if args.opponent:
         extra = EvaluationPolicy.load(args.opponent, "cpu")
@@ -104,19 +114,16 @@ def run(args):
     pool = load_stage1_training_pool("pool", include_metadata=True)
     _, held = split_pool(pool, 315, 24)
     reserved = sorted({d["archetype"] for d in held})
-    root = args.run_dir.resolve()
-    root.mkdir(parents=True, exist_ok=False)
-    print("Experiment directory", root)
     manifest = root / "manifest.json"
-    write(manifest, dict(teacher=teacher_path, teacher_sha256=fingerprint(teacher_path),
+    write(manifest, dict(teacher=teacher_path, teacher_sha256=sha, source=source, main_update=payload["iter"],
                          validation_families=reserved, arguments=vars(args), torch=torch.__version__))
     config = json.loads(TEMPLATE.read_text(encoding="utf-8"))
-    config["historical"][0].update(checkpoint=str(teacher_path), sha256=fingerprint(teacher_path))
+    config["historical"] = [dict(id=version, checkpoint=str(teacher_path), sha256=sha)]
     config.update(test_decks=str((TEMPLATE.parent / config["test_decks"]).resolve()),
                   workers=args.workers_per_rank * args.gpus, seed=args.seed,
                   interactions_per_update=args.interactions_per_rank * args.gpus,
                   minibatch=args.batch_per_rank * args.gpus, excluded_families=reserved)
-    result = dict(initialization={}, training={}, evaluation={})
+    result = dict(main_update=payload["iter"], teacher_sha256=sha, initialization={}, training={}, evaluation={})
     for size in ("large", "deep"):
         initial = root / f"{size}-init.pt"
         result["initialization"][size] = initialize(teacher, size, initial)
@@ -155,7 +162,7 @@ def run(args):
         write(root / "progress.json", result)
 
     held_panel = ("--manifest", manifest, "--pairs", args.pairs)
-    evaluate("u400", teacher_path, [deep, large], 5911, *held_panel)
+    evaluate(version, teacher_path, [deep, large], 5911, *held_panel)
     evaluate("head_to_head", deep, [large], 9265, *held_panel)
     if args.opponent:
         evaluate("other", args.opponent, [deep, large], 8393, "--pairs", args.pairs * 2)
@@ -179,7 +186,10 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--teacher", type=Path)
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--league-dir", type=Path, default=Path(os.environ.get("LEAGUE_RUN_DIR") or "runs/stage1-league"),
+                        help="read Main from this league's league_latest.pt")
+    source.add_argument("--teacher", type=Path, help="explicitly override the live Main with an exported policy")
     p.add_argument("--opponent", type=Path, help="additional frozen opponent evaluated on the full pool")
     p.add_argument("--run-dir", type=Path, default=Path(datetime.now().strftime("runs/capacity-%Y%m%d-%H%M%S")))
     p.add_argument("--gpus", type=int, default=8, help="number of local ranks")

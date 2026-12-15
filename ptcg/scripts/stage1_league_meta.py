@@ -42,8 +42,7 @@ def prepare(run, output, source, recent, max_decisions, seed):
 
     from ptcg.stage1_eval import fingerprint
     from ptcg.stage1_league import MAIN, policy_digest, read_policy, save_checkpoint
-    from ptcg.stage1_league_train import FORMAT
-    from ptcg.stage1_model import CHECKPOINT_FORMAT
+    from ptcg.stage1_league_train import live_main_payload
 
     path = output / "manifest.json"
     if path.exists():
@@ -55,12 +54,11 @@ def prepare(run, output, source, recent, max_decisions, seed):
         return manifest
 
     state = torch.load(run / "league_latest.pt", map_location="cpu", weights_only=True, mmap=True)
-    if state["format"] != FORMAT or state["config"]["deck_mode"] == "random":
+    latest = live_main_payload(state)
+    if state["config"]["deck_mode"] == "random":
         raise ValueError("meta evaluation requires a Stage One league with a fixed deck pool")
     main_id = next(spec["id"] for spec in state["config"]["learners"] if spec["role"] == MAIN)
     main = state["learners"][main_id]
-    latest = dict(format=CHECKPOINT_FORMAT, model_config=state["model_config"], model=main["model"],
-                  history_events=state["history_events"], iter=main["updates"])
     candidates = normalize_decks(state["pool"])
     panel = read_json(source)
     opponents = normalize_decks(panel if isinstance(panel, list) else panel["opponents"], opponents=True)

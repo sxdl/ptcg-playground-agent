@@ -9,19 +9,42 @@ import numpy as np
 import torch
 
 from ptcg.scripts.stage1_ddp_check import _samples
-from ptcg.scripts.stage1_capacity import training_metrics
+from ptcg.scripts.stage1_capacity import load_teacher, training_metrics
 from ptcg.scripts.stage1_generalist_eval import panels
 from ptcg.scripts.stage1_v3_compare import compare
 from ptcg.scripts.stage1_v3_data import EVENTS, split_pool, transitions
 from ptcg.scripts.stage1_v3_pretrain import Dynamics, batch_loss, first_logp
 from ptcg.stage1_encode import VisibleHistory, encode_decision
 from ptcg.stage1_growth import inherit
+from ptcg.stage1_league_train import FORMAT
 from ptcg.stage1_model import ModelConfig, StageOneNet
 
 
 class V3Tests(unittest.TestCase):
     def setUp(self):
         self.cfg = ModelConfig(1, 32, 4, 64, 8)
+
+    def test_capacity_uses_saved_main_between_publications(self):
+        with TemporaryDirectory() as directory:
+            league = Path(directory)
+            state = dict(format=FORMAT, tick=1234, model_config={}, history_events=128,
+                         config=dict(learners=[dict(id="other", role="main_exploiter"),
+                                               dict(id="champion", role="main")]),
+                         learners=dict(other=dict(updates=700, model={}),
+                                       champion=dict(updates=413, model={"w": torch.tensor([5.])})),
+                         published=dict(champion=dict(update=410)))
+            torch.save(state, league / "league_latest.pt")
+            policy, source = load_teacher(league)
+            self.assertEqual(source["window"], 1234)
+            self.assertEqual(policy["iter"], 413)
+            self.assertEqual(policy["model"]["w"].item(), 5.)
+            self.assertEqual(policy["history_events"], 128)
+            state["config"]["learners"].pop()
+            torch.save(state, league / "league_latest.pt")
+            with self.assertRaisesRegex(ValueError, "Main"):
+                load_teacher(league)
+            with self.assertRaisesRegex(FileNotFoundError, "league_latest.pt"):
+                load_teacher(league / "missing")
 
     def test_widen_preserves_trained_affine_norms_and_attention(self):
         with torch.random.fork_rng(devices=[]):
