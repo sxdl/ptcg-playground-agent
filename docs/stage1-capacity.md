@@ -21,6 +21,23 @@ bash launch_stage1_20m.sh
 bash launch_stage1_20m.sh --league-dir /path/to/stage1-league --opponent /path/to/iter1010.pt
 ```
 
+## 对已有 50 窗权重补做对战
+
+在已有实验的训练节点上运行以下命令。此模式不训练，不修改原策略和原报告。
+
+```bash
+git pull --ff-only
+bash launch_stage1_20m.sh --evaluate-only
+```
+
+默认按 `summary.json` 修改时间选择 `runs/capacity-*` 中最近完成的 50 窗实验。多个实验并存时可在命令末尾加 `--run-dir runs/capacity-具体目录`。脚本会与同级目录中使用相同 Main 更新编号的已完成实验核对模型张量和编码配置。若保留了两份扩容初始权重，也核对它们。相同策略经重新保存，文件哈希仍可能变化。
+
+对手默认取 `runs/stage1/checkpoints/iter_00001010.pt`，也会从联赛的 `policies/` 和 `runs/v3-init/iter1010.pt` 查找相同策略。可用 `--opponent PATH` 指定其他冻结对手。Iter 1010 是早期联赛的起点，与 Main 有共同来源，本次 50 窗短训没有直接用它做对手。
+
+两轮各自重抽构筑与配对，每轮覆盖 122 个家族。冻结 Main、3M、20M 各自对同一旧策略打 976 局，另有 976 局 20M 直接对 3M。共 7,808 局，最多用 8 张可见 GPU，每卡 16 个引擎 worker。可传 `--gpus 1 --workers 8 --pairs 1` 检查流程。
+
+查看原实验下的 `transfer-*/summary.json`。其中 `previous` 记录跨实验的初始权重一致性，`panels` 按对战种子分别报告结果。`large_minus_main` 与 `large_minus_deep` 是对同一旧策略的配对得分率差，`large_vs_deep` 是直接交手。全池含本轮 98 个训练家族，两次抽样共用相同策略与家族，不能替代独立训练种子或 Kaggle 天梯验证。
+
 ## 导出或评估中断后继续
 
 在同一工作目录更新分支，传入原实验目录。将下面的目录名换成对应任务日志中的名称。

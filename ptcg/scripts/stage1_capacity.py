@@ -57,10 +57,11 @@ def initialize(teacher, size, path):
     value_error = (predicted - value).abs().max().item()
     if not (error < 1e-3 and value_error < 1e-3):
         raise ValueError(f"{size} initialization failed, probability/value errors {error}, {value_error}")
-    save_checkpoint(path, dict(format=CHECKPOINT_FORMAT, model_config=asdict(model.config),
-                               history_events=teacher.history_events, model=model.state_dict(), iter=0))
+    payload = dict(format=CHECKPOINT_FORMAT, model_config=asdict(model.config),
+                   history_events=teacher.history_events, model=model.state_dict(), iter=0)
+    save_checkpoint(path, payload)
     return dict(parameters=sum(p.numel() for p in model.parameters()), max_probability_error=error,
-                max_value_error=value_error, sha256=fingerprint(path))
+                max_value_error=value_error, sha256=fingerprint(path), policy_digest=policy_digest(payload))
 
 
 def command(log, *argv):
@@ -120,7 +121,8 @@ def prepare(args, root):
                   workers=args.workers_per_rank * args.gpus, seed=args.seed,
                   interactions_per_update=args.interactions_per_rank * args.gpus,
                   minibatch=args.batch_per_rank * args.gpus, excluded_families=reserved)
-    result = dict(main_update=payload["iter"], teacher_sha256=sha, initialization={}, training={}, evaluation={})
+    result = dict(main_update=payload["iter"], teacher_sha256=sha, teacher_policy_digest=policy_digest(payload),
+                  initialization={}, training={}, evaluation={})
     for size in ("large", "deep"):
         initial = root / f"{size}-init.pt"
         result["initialization"][size] = initialize(teacher, size, initial)

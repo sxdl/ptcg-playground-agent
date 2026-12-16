@@ -12,6 +12,7 @@ import torch
 
 from ptcg.scripts.stage1_ddp_check import _samples
 from ptcg.scripts.stage1_capacity import export_completed, load_teacher, resume_experiment, training_metrics
+from ptcg.scripts.stage1_capacity_eval import check_inputs, latest
 from ptcg.scripts.stage1_generalist_eval import panels
 from ptcg.scripts.stage1_v3_compare import compare
 from ptcg.scripts.stage1_v3_data import EVENTS, split_pool, transitions
@@ -19,14 +20,40 @@ from ptcg.scripts.stage1_v3_pretrain import Dynamics, SIZES, batch_loss, first_l
 from ptcg.stage1_encode import VisibleHistory, encode_decision
 from ptcg.stage1_eval import fingerprint
 from ptcg.stage1_growth import inherit
-from ptcg.stage1_league import read_policy
+from ptcg.stage1_league import read_policy, save_checkpoint
 from ptcg.stage1_league_train import FORMAT
-from ptcg.stage1_model import ModelConfig, StageOneNet
+from ptcg.stage1_model import CHECKPOINT_FORMAT, ModelConfig, StageOneNet
 
 
 class V3Tests(unittest.TestCase):
     def setUp(self):
         self.cfg = ModelConfig(1, 32, 4, 64, 8)
+
+    def test_transfer_selects_50_windows_and_checks_tensors(self):
+        def save(path, value, update):
+            save_checkpoint(path, dict(format=CHECKPOINT_FORMAT, history_events=128, iter=update,
+                                       model_config=asdict(self.cfg), model={"w": torch.tensor([value])}))
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            for windows in (50, 6):
+                run = parent / f"capacity-{windows}"
+                run.mkdir()
+                save(run / "main_u600.pt", 1, 600)
+                save(run / "large-init.pt", windows, 0)
+                manifest = dict(arguments=dict(windows=windows))
+                (run / "manifest.json").write_text(json.dumps(manifest))
+                summary = dict(main_update=600, teacher_sha256=fingerprint(run / "main_u600.pt"))
+                (run / "summary.json").write_text(json.dumps(summary))
+            root = latest(parent)
+            self.assertEqual(root.name, "capacity-50")
+            save(root / "large.pt", 2, 50)
+            save(root / "deep.pt", 3, 50)
+            save(parent / "other.pt", 4, 1010)
+            _, metadata = check_inputs(root, parent / "other.pt")
+            self.assertTrue(metadata["previous"][0]["same_main"])
+            self.assertFalse(metadata["previous"][0]["same_large_init"])
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                check_inputs(root, root / "main_u600.pt")
 
     def test_capacity_uses_saved_main_between_publications(self):
         with TemporaryDirectory() as directory:
