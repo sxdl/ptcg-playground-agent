@@ -50,7 +50,7 @@ def config(**overrides):
 def ddp_league_worker(rank, directory):
     args = SimpleNamespace(config=directory / "config.json", resume=False,
                            run_dir=directory / "run", windows=5, save_every=2, opponent_cache_size=None,
-                           deck_sampling=None)
+                           deck_sampling=None, keep_windows=[3, 6])
     init_group = torch.distributed.init_process_group
     update = LeagueTrainer.update
 
@@ -295,6 +295,13 @@ class TrainerTests(unittest.TestCase):
             torch.multiprocessing.spawn(ddp_league_worker, args=(root,), nprocs=2)
             run = root / "run"
             result = torch.load(run / "league_latest.pt", weights_only=True)
+            kept = sorted((run / "checkpoints").glob("*.pt"))
+            self.assertEqual([f.name for f in kept], ["w000003.pt", "w000006.pt"])
+            for path, expected in zip(kept, (3, 6)):
+                saved = torch.load(path, weights_only=True)
+                self.assertEqual(saved["tick"], expected)
+                self.assertEqual(len(saved["rank_rollouts"]), 2)
+                self.assertIn("optimizer", saved["learners"]["main"])
             self.assertEqual(result["config"]["sampling"]["learner_sampling"], "archetype")
             self.assertEqual(result["config"]["sampling"]["opponent_sampling"], "archetype")
             self.assertEqual(result["rollout_world"], 2)

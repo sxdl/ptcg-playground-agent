@@ -4,8 +4,21 @@ from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 import json
 import os
+import shutil
 import time
 from pathlib import Path
+
+
+def retain_checkpoint(directory, tick):
+    """Preserve the last atomically saved league state before the next window."""
+    source = directory / "league_latest.pt"
+    target = directory / "checkpoints" / f"w{tick:06d}.pt"
+    target.parent.mkdir(exist_ok=True)
+    if not target.exists():
+        temp = target.with_suffix(".pt.tmp")
+        shutil.copyfile(source, temp)
+        temp.replace(target)
+    return target
 
 
 def train_league(args, device, world):
@@ -62,6 +75,7 @@ def train_league(args, device, world):
             league.save()
         profile = getattr(args, "profile_windows", False)
         profile_cuda = profile and torch.device(device).type == "cuda"
+        keep = set(getattr(args, "keep_windows", ()))
         for index in range(args.windows):
             if profile_cuda:
                 torch.cuda.synchronize(device)
@@ -81,8 +95,13 @@ def train_league(args, device, world):
             schedule = league.config.report_every
             due = (schedule and update["learner"] == league.main.id and update["ppo"] is not None
                    and league.main.updates % schedule == 0)
-            if due or league.tick % args.save_every == 0 or index + 1 == args.windows:
+            if due or league.tick in keep or league.tick % args.save_every == 0 or index + 1 == args.windows:
                 league.save()
+            if league.tick in keep:
+                if parallel:
+                    parallel.on_root(lambda: str(retain_checkpoint(args.run_dir, league.tick)))
+                else:
+                    retain_checkpoint(args.run_dir, league.tick)
             if due:
                 result = parallel.on_root(lambda: league.report()) if parallel else league.report()
                 if league.rank == 0:
@@ -102,6 +121,8 @@ def main():
     train.add_argument("--resume", action="store_true")
     train.add_argument("--windows", type=int, required=True, help="number of additional rollout windows")
     train.add_argument("--save-every", type=int, default=10)
+    train.add_argument("--keep-windows", type=int, nargs="+", default=(),
+                       help="also keep separate full checkpoints at these absolute window numbers")
     train.add_argument("--profile-windows", action="store_true", help="log slowest rank time and max CUDA allocation")
     train.add_argument("--opponent-cache-size", type=int, help="frozen policies per rank, including on resume")
     train.add_argument("--deck-sampling", choices=("uniform", "archetype", "matches"),

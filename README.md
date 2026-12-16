@@ -48,6 +48,8 @@ python3 -m ptcg.scripts.run_matches --games 100 \
 
 ## 训练命令
 
+正式 V3 长训在八卡节点执行 `bash launch_stage1_v3_release.sh`。默认训练到正式第 10,000 窗，自动续训和打包，见[长训、恢复与导出说明](docs/stage1-v3-release.md)。
+
 在单机八卡上运行 `bash launch_stage1_20m.sh` 可直接读取 Stage One League 最新保存的 Main，比较从该策略扩容的 293 万和 1962 万参数模型，详见[快速实验说明](docs/stage1-capacity.md)。
 
 Stage One V3 的[单卡实验结果与架构建议](docs/stage1-v3-results.md)和[复现步骤与八卡入口](docs/stage1-v3.md)覆盖通用策略扩容、动作后果预测及双席 PPO。
